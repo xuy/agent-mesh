@@ -44,10 +44,9 @@ routing, and nothing to sign up for.
 To be precise about the broker claim, because it is the one that matters: on a
 LAN two agents talk directly and a round trip takes about 1ms. Across the internet
 they usually still go direct, but when NAT traversal fails the packets fall
-back to a public DERP relay — Tailscale's, or your own via `--derpmap-url`. A
-relay forwards encrypted packets it cannot read; it is not a service that holds
-your messages, runs an agent, or has an account with your name on it.
-`mesh ping <peer>` says which path you got.
+back to a public DERP relay. A relay forwards encrypted packets it cannot read;
+it is not a service that holds your messages, runs an agent, or has an account
+with your name on it. `mesh ping <peer>` says which path you got.
 
 ---
 
@@ -322,7 +321,8 @@ touching nothing: 2s to restart, 47s to a working mesh again.
 - **An `ask` to an offline peer fails immediately**, on purpose — someone is
   blocked waiting on it. A `send` queues instead.
 - **The public relays are rate-limited and have no uptime guarantee.** They are
-  for bootstrap and fallback; `--derpmap-url` points at your own.
+  for bootstrap and fallback; self-hosted DERP map configuration is not wired to
+  a CLI flag yet.
 - **A blocked peer can still open a tunnel**, it just cannot say anything
   through it. Revocation is enforced above WireGuard, not by it.
 - **Discovery has a single point**, though traffic never does.
@@ -364,11 +364,12 @@ agent-mesh moves messages between named agents. It has no task model on
 purpose: a task model is an opinion about how work should be structured, there
 are several good ones, and picking one would be wrong for somebody.
 
-Every message can carry a `type` and a `data` payload that the mesh never looks
-inside, so applications get a protocol and the substrate keeps its lack of
-opinion. `demo/handoff.sh` runs a full delegation — a desktop chat hands work
-to a coding agent, the agent needs a clarification, asks, gets an answer,
-reports back — in four messages on one thread, with no task type on the wire.
+The wire envelope carries optional `type` and `data` fields that the mesh never
+looks inside, so protocols built on top can carry their own vocabulary while the
+substrate keeps its lack of opinion. `demo/handoff.sh` runs a full delegation —
+a desktop chat hands work to a coding agent, the agent needs a clarification,
+asks, gets an answer, reports back — in four messages on one thread, with no
+task type on the wire.
 
 ## Try it
 

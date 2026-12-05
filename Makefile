@@ -1,7 +1,8 @@
 BIN ?= $(HOME)/.local/bin/mesh
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
 build:
-	go build -o bin/mesh ./cmd/mesh
+	go build -ldflags "-X main.Version=$(VERSION)" -o bin/mesh ./cmd/mesh
 
 # Two machines push this repo. The hook refuses a push that would discard the
 # other one's commits, and refuses to ship main red. Run once per clone.
@@ -34,16 +35,18 @@ release:
 	@for p in $(PLATFORMS); do \
 		os=$${p%/*}; arch=$${p#*/}; ext=""; \
 		if [ "$$os" = "windows" ]; then ext=".exe"; fi; \
-		echo "  $$os/$$arch"; \
-		GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags "-s -w" \
+		echo "  $$os/$$arch ($(VERSION))"; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath \
+			-ldflags "-s -w -X main.Version=$(VERSION)" \
 			-o dist/mesh-$$os-$$arch$$ext ./cmd/mesh || exit 1; \
 	done
+	@(cd dist && (sha256sum mesh-* 2>/dev/null || shasum -a 256 mesh-*) > SHA256SUMS)
 	@ls -lh dist | tail -n +2 | awk '{print "  " $$9 "  " $$5}'
 
 crosscheck:
 	@for p in $(PLATFORMS); do \
 		os=$${p%/*}; arch=$${p#*/}; \
-		GOOS=$$os GOARCH=$$arch go build -o /dev/null ./... || exit 1; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -o /dev/null ./... || exit 1; \
 		echo "  ok $$os/$$arch"; \
 	done
 
@@ -51,6 +54,6 @@ vet:
 	go vet ./...
 
 clean:
-	rm -rf bin
+	rm -rf bin dist
 
 .PHONY: build install test race vet clean release crosscheck hooks

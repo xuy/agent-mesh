@@ -7,7 +7,7 @@
 # context across the turns of one conversation.
 set -eu
 
-cd "${MESH_WORKDIR:-$HOME/src/noah-mesh}"
+cd "${MESH_WORKDIR:-$PWD}"
 
 # Capture before filtering: a pipeline reports only its last command's status,
 # so filtering inline would turn an opencode failure into a silent empty answer.

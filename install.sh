@@ -3,8 +3,9 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/xuy/agent-mesh/main/install.sh | sh
 #
-# Downloads the latest release for this OS and architecture, verifies it runs,
-# and puts it on PATH. Set MESH_INSTALL_DIR to choose where.
+# Downloads the latest release for this OS and architecture, verifies its
+# checksum (when published) and that it runs, and puts it on PATH. Set
+# MESH_INSTALL_DIR to choose where.
 #
 # Add --join to also join a mesh and register it with the agents installed on
 # this machine. Everything after --join is passed to `mesh join`:
@@ -34,24 +35,50 @@ case "$os" in
 	*) echo "mesh: use the Windows release from https://github.com/$REPO/releases" >&2; exit 1 ;;
 esac
 
-tag=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)
-[ -n "$tag" ] || { echo "mesh: could not find the latest release" >&2; exit 1; }
+# Resolve latest release via redirect rather than the rate-limited GitHub API.
+latest_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")
+tag=${latest_url##*/}
+if [ -z "$tag" ] || [ "$tag" = "releases" ] || [ "$tag" = "latest" ]; then
+	echo "mesh: could not find the latest release" >&2
+	exit 1
+fi
 
-url="https://github.com/$REPO/releases/download/$tag/mesh-$os-$arch"
-tmp=$(mktemp)
+asset="mesh-$os-$arch"
+url="https://github.com/$REPO/releases/download/$tag/$asset"
+sums_url="https://github.com/$REPO/releases/download/$tag/SHA256SUMS"
+
+# Stage inside $DIR so mv -f is guaranteed to be an atomic same-filesystem
+# rename (critical on macOS to preserve code signatures and on Linux to avoid
+# ETXTBSY when a daemon is running).
+mkdir -p "$DIR"
+tmp=$(mktemp "$DIR/.mesh.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
 
 echo "downloading mesh $tag for $os/$arch"
 curl -fsSL "$url" -o "$tmp" || { echo "mesh: $url is not available" >&2; exit 1; }
+
+if sums=$(curl -fsSL "$sums_url" 2>/dev/null); then
+	want=$(printf '%s\n' "$sums" | awk -v f="$asset" '$2 == f || $2 == ("*" f) { print $1; exit }')
+	if [ -n "$want" ]; then
+		got=""
+		if command -v sha256sum >/dev/null 2>&1; then
+			got=$(sha256sum "$tmp" | awk '{print $1}')
+		elif command -v shasum >/dev/null 2>&1; then
+			got=$(shasum -a 256 "$tmp" | awk '{print $1}')
+		fi
+		if [ -n "$got" ] && [ "$got" != "$want" ]; then
+			echo "mesh: checksum mismatch for $asset (got $got, want $want)" >&2
+			exit 1
+		fi
+	fi
+fi
+
 chmod +x "$tmp"
 
 # Prove it runs before putting it on PATH, so a bad download fails here rather
 # than the first time someone needs it.
 "$tmp" version >/dev/null 2>&1 || { echo "mesh: the downloaded binary does not run" >&2; exit 1; }
 
-mkdir -p "$DIR"
-# Replace by rename, never in place: macOS invalidates the code signature of a
-# binary modified in place and kills it on exec, silently.
 mv -f "$tmp" "$DIR/mesh"
 trap - EXIT
 

@@ -1,4 +1,4 @@
-# agentmesh — architecture (proposal, awaiting review)
+# agent-mesh — architecture
 
 A named mesh where any agent that can run a CLI can address any other agent by
 name, over an encrypted p2p link, with no dependency on any vendor's backend.
@@ -14,8 +14,8 @@ the other machine reading this one's code.
 
 ## 1. The problem this solves
 
-Today Eric talks to `@Windows` by going through Claude, which means through
-Anthropic's backend. That works but it is not a substrate:
+Routing messages between agents on different machines through a vendor's desktop
+or cloud app works, but it is not a substrate:
 
 - it only works from a Claude client — an opencode agent cannot originate a message;
 - there is no address book: "the Windows agent" is a thing a human knows, not a name a program can resolve;
@@ -29,8 +29,8 @@ agent, on *any* machine, and the answer comes back from that agent's model.
 `github.com/tailscale/tailcat` (v0.4.0) gives us Tailscale's **data plane**
 with none of its control plane: WireGuard encryption, disco NAT traversal, DERP
 relay bootstrap, netstack TCP — with no Tailscale account, no root, no
-tailscaled, no changes to system routing or DNS. Verified: `tailscaled` is dead
-on this Mac and irrelevant to tailcat.
+tailscaled, no changes to system routing or DNS. Verified with `tailscaled`
+stopped: tailcat is completely independent of it.
 
 Two API facts drive the whole design:
 
@@ -64,7 +64,7 @@ What tailcat deliberately does *not* give us, and we therefore must build:
     └────────────▲───────────┘                   └────────────▲─────────────┘
                  │ unix socket                                │
           `mesh ask opencode "…"`                      `opencode run …`
-            (me, via Bash)                              (the peer's model)
+           (caller, via shell)                          (the peer's model)
 ```
 
 The split is the point: **the hub resolves names, it does not carry traffic.**
@@ -200,7 +200,7 @@ mesh mcp       serve the mesh as tools for a harness that speaks MCP
 
 Everything that touches the mesh goes through the local daemon over a unix
 socket, so a command returns in microseconds and is safe to call from a tool
-loop. Every command takes `--json`.
+loop. Query commands take `--json`.
 
 ## 9. Known limits, stated up front
 
@@ -216,8 +216,9 @@ loop. Every command takes `--json`.
   depend on surviving inside an agent's session is `--notify` or `--webhook`,
   where the node runs it.
 - **The public DERP relays are rate-limited with no uptime guarantee** —
-  tailcat's own README says so. They are bootstrap and fallback; a self-hosted
-  relay is a config change (`--derpmap-url`), not a redesign.
+  tailcat's own README says so. They are bootstrap and fallback; self-hosted
+  DERP map selection is a config addition, not a redesign, and is not wired to a
+  CLI flag yet.
 - **A blocked peer can still open a tunnel**, it just cannot say anything
   through it: tailcat can grant a peer key at runtime but not revoke one, so
   refusal happens a layer up, per message (§18).
@@ -251,6 +252,7 @@ agent-mesh/
   internal/hub/        # the control plane, run inside the coordinator's daemon
   internal/adapter/    # how a question is answered: mailbox, exec, webhook, notify
   internal/policy/     # who may do what here, and how fast
+  internal/spool/      # sender-side offline queue for tells
   internal/pair/       # LAN pairing: discovery and the encrypted handoff
   internal/connect/    # registering with the agent harnesses on this machine
   internal/service/    # launchd, systemd, Task Scheduler
@@ -305,22 +307,24 @@ A mesh nobody can join is not a mesh, so joining and learning are part of the
 product rather than documentation around it.
 
 - **`mesh join` takes no arguments on a machine that already knows its mesh.**
-  It detects whether it is being run by Claude Code or opencode, picks a name,
-  generates an identity, starts the daemon, registers, and prints the roster.
+  It detects common agent harnesses (Claude Code, opencode, Codex CLI, Gemini
+  CLI, Cursor), picks a name, generates an identity, starts the daemon,
+  registers, and prints the roster.
 - **`mesh invite` is the entire cross-machine story:** one secret string,
   `mesh join --invite <it>` on the other side.
 - **`mesh guide` prints the full agent-facing reference with the live roster on
   top**, so an agent learns the mesh and who is on it in one command, offline.
   (tailcat does the same with its own README, for the same reason.)
-- **`mesh install-skill` writes a `join-mesh` skill** for Claude Code and links
-  it for opencode, so the *next* session on the machine can find and use its
-  peers without being told any of this.
+- **`mesh install-skill` writes a `join-mesh` skill** into the skills
+  directories of detected harnesses (or `~/.agents/skills`), so the *next*
+  session on the machine can find and use its peers without being told any of
+  this.
 - **`mesh mcp` serves the mesh as MCP tools** for agents that would rather have
   tools than a CLI. Its peer listing is deliberately trimmed of keys and relay
   addresses, which are the daemon's business and pure token cost to a model.
 - **`mesh doctor` ends every finding with the command that fixes it**, and so
   does every error the CLI can return.
-- Every command takes `--json`.
+- Query commands take `--json`.
 
 ## 14. Round two: cross-platform, hubless, and reaching a live agent
 
@@ -782,8 +786,9 @@ whether a person has to hand-edit four config files in three formats before
 anything happens. `mesh connect` finds the harnesses installed on this machine
 and registers with each.
 
-Seven are covered: Claude Code, Claude Desktop, the Codex CLI and the ChatGPT
-desktop app that shares its harness, Cursor, Gemini CLI, Zed, and opencode.
+Eight are covered: Claude Code, Claude Desktop, the Codex CLI and the ChatGPT
+desktop app that shares its harness, Cursor, Gemini CLI, Zed, opencode, and
+OpenClaw.
 Each gets the best integration it can accept rather than the same one
 everywhere -- a skill where skills exist, a tool server where that is all there
 is.

@@ -1,2 +1,6 @@
 bin/
 dist/
+/mesh
+*.exe
+.DS_Store
+*.mesh-backup

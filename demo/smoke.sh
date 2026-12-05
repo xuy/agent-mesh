@@ -89,6 +89,10 @@ expect "@all is built in"           "beta ran"    "$(a ask @all --timeout 60s 'e
 echo
 echo "who may do what"
 expect "beta pinned alpha's key"    "alpha"       "$(b trust)"
+b deny alpha >/dev/null
+expect "deny stops asking"          "mesh allow alpha" "$(a ask beta --timeout 30s 'denied?' 2>&1 || true)"
+b allow --all >/dev/null
+expect "allow --all restores asking" "beta ran: allowed?" "$(a ask beta --timeout 60s 'allowed?' 2>&1)"
 b block alpha >/dev/null
 expect "a block bites immediately"  "blocked"     "$(a send beta 'still there?' 2>&1 || true)"
 b unblock alpha >/dev/null
@@ -171,8 +175,15 @@ if command -v claude >/dev/null 2>&1; then
 	mkdir -p "$CH"
 	HOME="$CH" claude mcp add --scope user agent-mesh -- \
 		"$(command -v mesh)" mcp --name alpha >/dev/null 2>&1
-	expect "a real MCP client connects" "Connected" \
-		"$(HOME="$CH" MESH_HOME="$A" MESH_NAME=alpha claude mcp list 2>&1 || true)"
+	CLAUDE_MCP=$(HOME="$CH" MESH_HOME="$A" MESH_NAME=alpha claude mcp list 2>&1 || true)
+	case "$CLAUDE_MCP" in
+	*"folder not trusted"*)
+		printf '  skip  a real MCP client connects (claude requires interactive folder trust)\n'
+		;;
+	*)
+		expect "a real MCP client connects" "Connected" "$CLAUDE_MCP"
+		;;
+	esac
 fi
 
 echo
