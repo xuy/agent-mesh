@@ -20,6 +20,7 @@ import (
 	"github.com/xuy/agent-mesh/internal/config"
 	"github.com/xuy/agent-mesh/internal/hub"
 	"github.com/xuy/agent-mesh/internal/ident"
+	"github.com/xuy/agent-mesh/internal/pair"
 	"github.com/xuy/agent-mesh/internal/policy"
 	"github.com/xuy/agent-mesh/internal/spool"
 	"github.com/xuy/agent-mesh/internal/wire"
@@ -57,6 +58,7 @@ type Node struct {
 	// its own daemon, which is the default for the first node in a mesh.
 	coord        *hub.Hub
 	releaseLocal func()
+	knocks       *pair.KnockListener
 
 	// policy decides which peers this node deals with and what they may make
 	// it do. Consulted per message, so blocking takes effect immediately
@@ -395,6 +397,19 @@ func (n *Node) Start() error {
 		n.hubUp = true
 		n.mu.Unlock()
 		n.logf("%s is the coordinator for mesh %q", n.cfg.Name, n.mesh.Name)
+		if kl, kerr := pair.ListenKnock(n.mesh, n.logf, func(pk pair.PendingKnock) {
+			msg := fmt.Sprintf("%s (%s) wants to join mesh %q -- check code %s; run: mesh approve %s",
+				pk.Name, pk.Host, n.mesh.Name, pk.Code, pk.Code)
+			n.logf("%s", msg)
+			n.notifyWaiters(wire.Envelope{
+				ID: wire.NewID(), From: "mesh", To: n.cfg.Name,
+				Kind: wire.KindTell, Body: msg, TS: time.Now().UTC(),
+			})
+		}); kerr != nil {
+			n.logf("lan knock listener unavailable: %v", kerr)
+		} else {
+			n.knocks = kl
+		}
 	} else {
 		go n.registrar()
 	}
@@ -484,6 +499,9 @@ func (n *Node) Close() error {
 		if n.releaseLocal != nil {
 			n.releaseLocal()
 		}
+		if n.knocks != nil {
+			n.knocks.Close()
+		}
 		if n.coord != nil {
 			_ = n.coord.Close()
 		}
@@ -552,6 +570,30 @@ func (n *Node) Peers() []ident.Info {
 		out = append(out, i)
 	}
 	return out
+}
+
+// PendingKnocks returns LAN machines currently waiting for approval to join.
+func (n *Node) PendingKnocks() []pair.PendingKnock {
+	if n.knocks == nil {
+		return nil
+	}
+	return n.knocks.Pending()
+}
+
+// ApproveKnock admits a pending LAN joiner matching the 4-digit check code.
+func (n *Node) ApproveKnock(code string) (pair.PendingKnock, error) {
+	if n.knocks == nil {
+		return pair.PendingKnock{}, fmt.Errorf("this node is not the mesh coordinator")
+	}
+	return n.knocks.Approve(code)
+}
+
+// DenyKnock rejects a pending LAN joiner matching the 4-digit check code.
+func (n *Node) DenyKnock(code string) (pair.PendingKnock, error) {
+	if n.knocks == nil {
+		return pair.PendingKnock{}, fmt.Errorf("this node is not the mesh coordinator")
+	}
+	return n.knocks.Deny(code)
 }
 
 // HubUp reports whether the control-plane connection is currently up. The mesh

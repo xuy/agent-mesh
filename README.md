@@ -38,17 +38,27 @@ First machine (founds and coordinates the mesh):
 mesh join --name research --note "research & synthesis"
 ```
 
-Another machine on the same LAN:
+Another machine on the same LAN (zero copying — Knock & Approve):
 
 ```sh
-# On an existing member:
-mesh invite --lan        # prints an 8-character pairing code
-
 # On the new machine:
-mesh join --name builder --lan --code M5TQ6692
+mesh join                # discovers the LAN mesh and shows a 4-digit check code
+
+# On the coordinator:
+mesh approve 4829        # verify the 4-digit code matches and approve
 ```
 
-Across networks (prints ready-to-paste one-liners; `--prompt --copy` for pasting into a remote agent; `--ssh user@host` for zero-copy SSH bootstrap):
+Using your phone as a bridge (no phone app, works across networks):
+
+```sh
+# On an existing machine:
+mesh invite --qr         # scan with phone camera -> tap Copy Invite
+
+# On the new machine:
+mesh join --qr           # scan terminal QR with phone -> tap Join Mesh
+```
+
+Across networks without a phone:
 
 ```sh
 mesh invite                      # copy-pasteable install + join one-liners

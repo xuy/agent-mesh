@@ -89,6 +89,9 @@ func cmdJoin(args []string) error {
 	meshName := fs.String("mesh", "", "name for a new mesh, if this is the first node")
 	lan := fs.Bool("lan", false, "find the mesh on the local network instead of pasting an invite")
 	code := fs.String("code", "", "the short code shown by `mesh invite --lan` on the other machine")
+	knock := fs.Bool("knock", false, "knock on a LAN mesh and wait for `mesh approve <code>` on the coordinator")
+	qrMode := fs.Bool("qr", false, "show a terminal QR code so your phone can send the invite to this machine")
+	host := fs.String("host", "", "LAN IP to advertise in --qr mode (default: auto-detected)")
 	from := fs.String("from", "", "the other machine's address, if the two cannot find each other")
 	agent := fs.String("agent", "", "what software is behind this node (default: detected)")
 	execCmd := fs.String("exec", "", "answer questions by running this shell command instead of parking them for a human")
@@ -100,7 +103,33 @@ func cmdJoin(args []string) error {
 	wait := fs.Duration("wait", 90*time.Second, "how long to wait for the tunnel to come up")
 	fs.Parse(args)
 
-	if *lan || *code != "" || *from != "" {
+	if *qrMode {
+		m, err := receiveOverQR(*host)
+		if err != nil {
+			return err
+		}
+		if err := m.Save(); err != nil {
+			return err
+		}
+		fmt.Printf("received invite for mesh %q\n", m.Name)
+	} else if *knock {
+		ag := *agent
+		if ag == "" {
+			ag = detectAgent()
+		}
+		nm := *name
+		if nm == "" {
+			nm = defaultName(ag)
+		}
+		m, err := knockOnLAN(nm, *from)
+		if err != nil {
+			return err
+		}
+		if err := m.Save(); err != nil {
+			return err
+		}
+		fmt.Printf("joined mesh %q\n", m.Name)
+	} else if *lan || *code != "" || *from != "" {
 		m, err := fetchOverLAN(*code, *from)
 		if err != nil {
 			return err
@@ -110,7 +139,7 @@ func cmdJoin(args []string) error {
 		}
 		fmt.Printf("found mesh %q on this network\n", m.Name)
 	} else if *invite != "" {
-		m, err := config.ParseInvite(*invite)
+		m, err := config.ParseInvite(pair.ExtractInvite(*invite))
 		if err != nil {
 			return err
 		}
@@ -120,12 +149,20 @@ func cmdJoin(args []string) error {
 		fmt.Printf("joined mesh %q\n", m.Name)
 	}
 	// No mesh here and no invite: check LAN briefly when interactive so a user
-	// on a second machine does not accidentally found a split-brain second mesh.
+	// on a second machine can knock & approve instead of founding a second mesh.
 	m, err := config.LoadMesh()
 	founding := false
 	if err != nil {
-		if *meshName == "" && *invite == "" && !*lan && *code == "" && *from == "" && isTTY(os.Stdin) {
-			if discovered, ok, derr := maybeJoinFromLAN(); derr != nil {
+		if *meshName == "" && *invite == "" && !*lan && !*knock && !*qrMode && *code == "" && *from == "" && isTTY(os.Stdin) {
+			ag := *agent
+			if ag == "" {
+				ag = detectAgent()
+			}
+			nm := *name
+			if nm == "" {
+				nm = defaultName(ag)
+			}
+			if discovered, ok, derr := maybeJoinFromLAN(nm); derr != nil {
 				return derr
 			} else if ok {
 				m = discovered
@@ -224,7 +261,7 @@ func cmdJoin(args []string) error {
 	return joinSummary(nm, m.Name)
 }
 
-func maybeJoinFromLAN() (config.Mesh, bool, error) {
+func maybeJoinFromLAN(nodeName string) (config.Mesh, bool, error) {
 	var zero config.Mesh
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -232,18 +269,106 @@ func maybeJoinFromLAN() (config.Mesh, bool, error) {
 	if err != nil || len(found) == 0 {
 		return zero, false, nil
 	}
-	fmt.Printf("Found mesh %q offering an invite on this network.\n", found[0].Mesh)
-	fmt.Print("Enter its 8-character code (or press Enter to start a new mesh): ")
+	// Prefer an active `mesh invite --lan` code offer if one is up; otherwise
+	// use passive Knock & Approve against the running coordinator daemon.
+	for _, f := range found {
+		if f.Mode == pair.ModeCode {
+			fmt.Printf("Found mesh %q offering a pairing code on this network.\n", f.Mesh)
+			fmt.Print("Enter its 8-character code (or press Enter to start a new mesh): ")
+			line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+			code := pair.NormalizeCode(line)
+			if code == "" {
+				return zero, false, nil
+			}
+			m, err := fetchOverLAN(code, f.Addr)
+			if err != nil {
+				return zero, false, err
+			}
+			return m, true, nil
+		}
+	}
+	target := found[0]
+	fmt.Printf("Found mesh %q on this network.\n", target.Mesh)
+	fmt.Print("Request to join it? [Y/n]: ")
 	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	code := pair.NormalizeCode(line)
-	if code == "" {
+	ans := strings.ToLower(strings.TrimSpace(line))
+	if ans == "n" || ans == "no" {
 		return zero, false, nil
 	}
-	m, err := fetchOverLAN(code, found[0].Addr)
+	m, err := knockAt(target.Mesh, target.Addr, nodeName)
 	if err != nil {
 		return zero, false, err
 	}
 	return m, true, nil
+}
+
+func knockOnLAN(nodeName, from string) (config.Mesh, error) {
+	var zero config.Mesh
+	if from != "" {
+		return knockAt("mesh", from, nodeName)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	fmt.Print("looking for a mesh on this network...")
+	found, err := pair.Discover(ctx, 3*time.Second)
+	fmt.Println()
+	if err != nil {
+		return zero, fmt.Errorf("%w -- try again with --from <coordinator IP:port>", err)
+	}
+	for _, f := range found {
+		if f.Mode == pair.ModeKnock {
+			return knockAt(f.Mesh, f.Addr, nodeName)
+		}
+	}
+	return zero, fmt.Errorf("no mesh coordinator answered on this network (try `mesh join --qr` or `mesh join --invite <string>`)")
+}
+
+func knockAt(meshName, addr, nodeName string) (config.Mesh, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute+15*time.Second)
+	defer cancel()
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	go func() {
+		select {
+		case <-sig:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return pair.Knock(ctx, addr, nodeName, func(code string) {
+		fmt.Printf("\nWaiting for approval on mesh %q...\n", meshName)
+		fmt.Printf("Check code:  %s\n", code)
+		fmt.Printf("\nOn the coordinator machine, run:\n    mesh approve %s\n\n", code)
+	})
+}
+
+func receiveOverQR(host string) (config.Mesh, error) {
+	var zero config.Mesh
+	qb, gotCh, err := pair.ReceiveInviteQR(host)
+	if err != nil {
+		return zero, err
+	}
+	defer qb.Close()
+
+	fmt.Println("Scan this QR code with your phone camera and paste your invite:")
+	fmt.Println()
+	fmt.Print(qb.QR)
+	fmt.Printf("\nURL: %s\n", qb.URL)
+	fmt.Println("Tip: run `mesh invite --qr` on the first machine to copy the invite onto your phone.")
+	fmt.Println("Waiting for your phone... (Ctrl+C to cancel)")
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	select {
+	case m := <-gotCh:
+		return m, nil
+	case <-time.After(10 * time.Minute):
+		return zero, fmt.Errorf("timed out waiting for invite from phone")
+	case <-sig:
+		return zero, fmt.Errorf("cancelled")
+	}
 }
 
 func joinSummary(nm, mesh string) error {
@@ -350,7 +475,11 @@ func fetchOverLAN(code, from string) (config.Mesh, error) {
 		if err != nil {
 			return zero, fmt.Errorf("%w -- try again with --from <the other machine's IP>", err)
 		}
-		candidates = found
+		for _, f := range found {
+			if f.Mode == pair.ModeCode {
+				candidates = append(candidates, f)
+			}
+		}
 	}
 	if len(candidates) == 0 {
 		return zero, fmt.Errorf("no machine on this network is offering an invite.\n" +

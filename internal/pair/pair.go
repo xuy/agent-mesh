@@ -42,6 +42,9 @@ const (
 	probeKind = "agent-mesh/probe/1"
 	offerKind = "agent-mesh/offer/1"
 
+	ModeCode  = "code"
+	ModeKnock = "knock"
+
 	maxConcurrentHandoffs = 2
 	maxFailedAttempts     = 10
 )
@@ -119,6 +122,7 @@ type offer struct {
 	Kind string `json:"kind"`
 	Mesh string `json:"mesh"`
 	Port int    `json:"port"`
+	Mode string `json:"mode,omitempty"`
 }
 
 // Offering is an open invitation on the local network.
@@ -176,7 +180,7 @@ func (o *Offering) listenForProbes() error {
 	if err != nil {
 		return err
 	}
-	c, err := net.ListenPacket("udp4", fmt.Sprintf("0.0.0.0:%d", group.Port))
+	c, err := listenReuseUDP(fmt.Sprintf("0.0.0.0:%d", group.Port))
 	if err != nil {
 		return err
 	}
@@ -233,7 +237,7 @@ func (o *Offering) announce() {
 		if json.Unmarshal(buf[:n], &p) != nil || p.Kind != probeKind {
 			continue
 		}
-		reply, _ := json.Marshal(offer{Kind: offerKind, Mesh: o.mesh.Name, Port: port})
+		reply, _ := json.Marshal(offer{Kind: offerKind, Mesh: o.mesh.Name, Port: port, Mode: ModeCode})
 		_, _ = o.pc.WriteTo(reply, from)
 	}
 }
@@ -348,6 +352,7 @@ func (o *Offering) Close() {
 type Found struct {
 	Mesh string
 	Addr string
+	Mode string // ModeCode ("code") or ModeKnock ("knock")
 }
 
 // Discover looks for meshes offering an invite on this network.
@@ -411,11 +416,16 @@ func Discover(ctx context.Context, wait time.Duration) ([]Found, error) {
 			continue
 		}
 		addr := net.JoinHostPort(host, fmt.Sprint(o.Port))
-		if seen[addr] {
+		mode := o.Mode
+		if mode == "" {
+			mode = ModeCode
+		}
+		key := addr + "|" + mode
+		if seen[key] {
 			continue
 		}
-		seen[addr] = true
-		out = append(out, Found{Mesh: o.Mesh, Addr: addr})
+		seen[key] = true
+		out = append(out, Found{Mesh: o.Mesh, Addr: addr, Mode: mode})
 	}
 	return out, nil
 }

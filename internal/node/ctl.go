@@ -13,6 +13,7 @@ import (
 
 	"github.com/xuy/agent-mesh/internal/adapter"
 	"github.com/xuy/agent-mesh/internal/ident"
+	"github.com/xuy/agent-mesh/internal/pair"
 	"github.com/xuy/agent-mesh/internal/policy"
 	"github.com/xuy/agent-mesh/internal/spool"
 	"github.com/xuy/agent-mesh/internal/wire"
@@ -50,6 +51,7 @@ type CtlResp struct {
 	Trust   []*policy.Peer           `json:"trust,omitempty"`
 	Audit   []auditEntry             `json:"audit,omitempty"`
 	Outbox  map[string][]spool.Entry `json:"outbox,omitempty"`
+	Knocks  []pair.PendingKnock      `json:"knocks,omitempty"`
 }
 
 // Status is a snapshot of the daemon, for `mesh status` and `mesh doctor`.
@@ -276,6 +278,22 @@ func (n *Node) serveCtlConn(c net.Conn) {
 			return
 		}
 		_ = enc.Encode(CtlResp{Kind: "ok", Ping: &pr})
+	case "knocks":
+		_ = enc.Encode(CtlResp{Kind: "ok", Knocks: n.PendingKnocks()})
+	case "approve":
+		pk, err := n.ApproveKnock(req.ID)
+		if err != nil {
+			fail(err)
+			return
+		}
+		_ = enc.Encode(CtlResp{Kind: "ok", Body: fmt.Sprintf("approved %s (%s, code %s)", pk.Name, pk.Host, pk.Code)})
+	case "deny-knock":
+		pk, err := n.DenyKnock(req.ID)
+		if err != nil {
+			fail(err)
+			return
+		}
+		_ = enc.Encode(CtlResp{Kind: "ok", Body: fmt.Sprintf("denied %s (%s, code %s)", pk.Name, pk.Host, pk.Code)})
 	case "stop":
 		_ = enc.Encode(CtlResp{Kind: "ok", Body: "stopping " + n.cfg.Name})
 		go func() { time.Sleep(100 * time.Millisecond); n.requestExit(0) }()

@@ -223,7 +223,9 @@ func cmdInvite(args []string) error {
 	fs := flag.NewFlagSet("invite", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "machine-readable output")
 	lan := fs.Bool("lan", false, "hand the invite over the local network, so the other machine only needs a short code")
-	minutes := fs.Int("minutes", 10, "how long the code stays valid")
+	qrMode := fs.Bool("qr", false, "show a terminal QR code so your phone can copy the invite to another machine")
+	host := fs.String("host", "", "LAN IP to advertise in --qr mode (default: auto-detected)")
+	minutes := fs.Int("minutes", 10, "how long the code or QR page stays valid")
 	raw := fs.Bool("raw", false, "print only the raw invite string")
 	cmdOnly := fs.Bool("cmd", false, "print only the one-line install+join command")
 	prompt := fs.Bool("prompt", false, "print a pasteable prompt for an agent on another machine")
@@ -240,6 +242,12 @@ func cmdInvite(args []string) error {
 	}
 	if *sshTarget != "" {
 		return bootstrapOverSSH(*sshTarget, m)
+	}
+	if *qrMode {
+		if *minutes <= 0 {
+			return fmt.Errorf("--minutes must be positive (got %d)", *minutes)
+		}
+		return offerOverQR(m, *host, time.Duration(*minutes)*time.Minute)
 	}
 	if *lan {
 		if *minutes <= 0 {
@@ -291,7 +299,8 @@ func cmdInvite(args []string) error {
 	fmt.Printf("  %s\n\n", oneLine)
 	fmt.Println("Windows (PowerShell):")
 	fmt.Printf("  %s\n\n", windowsOneLiner(inv))
-	fmt.Println("Or:  mesh invite --prompt --copy    (paste into any remote agent)")
+	fmt.Println("Or:  mesh invite --qr               (scan with phone -> `mesh join --qr` on other box)")
+	fmt.Println("     mesh invite --prompt --copy    (paste into any remote agent)")
 	fmt.Println("     mesh invite --ssh user@host    (push directly over SSH, zero copying)")
 	fmt.Println("     mesh invite --lan              (8-character LAN pairing code)")
 	fmt.Println("     mesh invite --raw              (invite token only)")
@@ -303,6 +312,47 @@ func cmdInvite(args []string) error {
 		}
 	}
 	return nil
+}
+
+// offerOverQR serves a one-tap mobile "Copy Invite" page on the LAN and
+// renders its URL as a compact terminal QR code.
+func offerOverQR(m config.Mesh, host string, ttl time.Duration) error {
+	hits := make(chan string, 4)
+	qb, err := pair.ServeInviteQR(m, host, func(remote string) {
+		select {
+		case hits <- remote:
+		default:
+		}
+	})
+	if err != nil {
+		return err
+	}
+	defer qb.Close()
+
+	fmt.Printf("Scan with your phone camera to copy the invite for mesh %q:\n\n", m.Name)
+	fmt.Print(qb.QR)
+	fmt.Printf("\nURL: %s\n", qb.URL)
+	fmt.Println("Then run `mesh join --qr` on the other computer and scan its QR code.")
+	fmt.Printf("Press Ctrl+C when done (expires in %s).\n", ttl)
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	timer := time.NewTimer(ttl)
+	defer timer.Stop()
+
+	for {
+		select {
+		case remote := <-hits:
+			fmt.Printf("  phone opened the invite from %s\n", remote)
+		case <-timer.C:
+			fmt.Println("\nQR invite expired.")
+			return nil
+		case <-sig:
+			fmt.Println("\nStopped serving QR invite.")
+			return nil
+		}
+	}
 }
 
 // offerOnLAN publishes the invite on the local network under a short code.
@@ -450,6 +500,9 @@ func cmdDoctor(args []string) error {
 		} else {
 			ok("nothing waiting on you")
 		}
+	}
+	if k, err := c.Do(node.CtlReq{Op: "knocks"}, nil); err == nil && len(k.Knocks) > 0 {
+		bad("%d machine(s) waiting for join approval.  run: mesh approve", len(k.Knocks))
 	}
 	return nil
 }

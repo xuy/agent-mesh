@@ -40,8 +40,10 @@ const usage = `mesh -- a named mesh for agents, over an encrypted peer-to-peer l
 
 Setting up:
 
-  mesh invite --lan           add a machine on this network: it needs one code
+  mesh invite --lan           add a machine on this network (8-char code)
+  mesh invite --qr            show a QR code for your phone to bridge to another box
   mesh invite [--prompt|--copy|--ssh user@host]  add a machine anywhere
+  mesh approve [code]         approve a LAN machine knocking via "mesh join"
   mesh connect                register the mesh with the agents installed here
   mesh install-skill          write the join-mesh skill into local agent skill dirs
   mesh service install        keep this node running across reboots and crashes
@@ -74,6 +76,8 @@ func main() {
 		err = cmdHub(args)
 	case "invite":
 		err = cmdInvite(args)
+	case "approve":
+		err = cmdApprove(args)
 	case "peers":
 		err = cmdPeers(args)
 	case "ask":

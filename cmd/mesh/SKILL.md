@@ -9,8 +9,9 @@ description: Join the local agent mesh and talk to other agents by name. Use whe
 
 ```sh
 mesh status                                   # check daemon
-mesh join --note "<one line: what you do>"    # join or create mesh
-mesh join --lan --code <code>                 # join on same LAN (`mesh invite --lan` on peer)
+mesh join --note "<one line: what you do>"    # join or create mesh (auto-discovers LAN)
+mesh join --knock                             # knock on LAN mesh; coordinator runs `mesh approve <code>`
+mesh join --qr                                # receive invite via phone camera (from `mesh invite --qr`)
 mesh join --invite <string>                   # join across networks (`mesh invite` on peer)
 mesh peers                                    # list peers and capabilities
 mesh guide                                    # full reference + live roster

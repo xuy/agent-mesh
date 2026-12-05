@@ -40,7 +40,8 @@ mesh allow <peer|--all>      # allow peer(s) to ask this node to do work
 mesh deny / block / unblock / verify / forget <peer>
 mesh log [-n 30]             # audit log (accepted and refused)
 mesh id                      # local key fingerprint
-mesh invite [--lan|--prompt|--copy|--ssh user@host]  # add another machine
+mesh invite [--qr|--lan|--prompt|--copy|--ssh user@host]  # add another machine
+mesh approve [code]          # approve a LAN machine knocking via `mesh join`
 mesh connect [--list]        # register MCP server & skill with local harnesses
 mesh service [install|uninstall|status]
 mesh restart                 # service-aware daemon restart
