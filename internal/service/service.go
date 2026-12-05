@@ -21,6 +21,8 @@ type Manager interface {
 	Install(name, exe string) error
 	// Uninstall removes it. Removing something absent is not an error.
 	Uninstall(name string) error
+	// Restart restarts an installed service immediately.
+	Restart(name string) error
 	// Status reports what the service manager thinks, in one line.
 	Status(name string) (string, error)
 }

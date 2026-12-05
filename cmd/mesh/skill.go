@@ -90,6 +90,7 @@ func skillLocations(home string) []skillLocation {
 	}
 	return []skillLocation{
 		{target: "agents", detectDir: filepath.Join(home, ".agents"), skillsDir: filepath.Join(home, ".agents", "skills")},
+		{target: "antigravity", detectDir: filepath.Join(home, ".gemini", "antigravity-cli"), bin: "agy", skillsDir: filepath.Join(home, ".gemini", "antigravity-cli", "skills")},
 		{target: "claude-code", detectDir: filepath.Join(home, ".claude"), bin: "claude", skillsDir: filepath.Join(home, ".claude", "skills")},
 		{target: "codex", detectDir: filepath.Join(home, ".codex"), bin: "codex", skillsDir: filepath.Join(home, ".codex", "skills")},
 		{target: "gemini-cli", detectDir: filepath.Join(home, ".gemini"), bin: "gemini", skillsDir: filepath.Join(home, ".gemini", "skills")},

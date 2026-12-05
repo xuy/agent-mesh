@@ -41,11 +41,11 @@ const usage = `mesh -- a named mesh for agents, over an encrypted peer-to-peer l
 Setting up:
 
   mesh invite --lan           add a machine on this network: it needs one code
-  mesh invite                 add a machine anywhere: it needs one string
+  mesh invite [--prompt|--copy|--ssh user@host]  add a machine anywhere
   mesh connect                register the mesh with the agents installed here
   mesh install-skill          write the join-mesh skill into local agent skill dirs
   mesh service install        keep this node running across reboots and crashes
-  mesh up / mesh down         run or stop this node's daemon by hand
+  mesh up / down / restart    run, stop, or restart this node's daemon
   mesh mcp                    serve the mesh as tools, for a harness that wants them
   mesh hub                    run the control plane as its own process (rarely needed:
                               the first node to join coordinates by default)
@@ -66,6 +66,8 @@ func main() {
 		err = cmdUp(args)
 	case "down":
 		err = cmdDown(args)
+	case "restart":
+		err = cmdRestart(args)
 	case "service":
 		err = cmdService(args)
 	case "hub":

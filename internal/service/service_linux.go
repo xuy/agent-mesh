@@ -95,6 +95,16 @@ func (s systemd) Uninstall(name string) error {
 	return nil
 }
 
+func (s systemd) Restart(name string) error {
+	if err := config.ValidateNodeName(name); err != nil {
+		return err
+	}
+	if out, err := exec.Command("systemctl", "--user", "restart", label(name)+".service").CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl restart: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func (s systemd) Status(name string) (string, error) {
 	if err := config.ValidateNodeName(name); err != nil {
 		return "", err

@@ -1,6 +1,7 @@
 // Package connect registers the mesh MCP server with detected local agent harnesses.
-// Parseable configs are updated atomically with a one-time backup; unparseable
-// or commented configs are left untouched and a manual snippet is returned.
+// JSON and JSONC (with comments) configs are updated atomically with a one-time
+// backup while preserving comments; syntactically invalid files are left untouched
+// and a manual snippet is returned.
 package connect
 
 import (
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/tailscale/hujson"
 	"github.com/xuy/agent-mesh/internal/config"
 )
 
@@ -21,19 +23,14 @@ type Result struct {
 	Present bool   `json:"present"`
 	Done    bool   `json:"done"`
 	Detail  string `json:"detail"`
-	// Manual is a snippet for the person to paste, when we would not edit the
-	// file safely ourselves.
-	Manual string `json:"manual,omitempty"`
+	Manual  string `json:"manual,omitempty"`
 }
 
 // Target is one harness we know how to register with.
 type Target struct {
-	Name  string
-	Label string
-	// Present reports whether this harness looks installed.
+	Name    string
+	Label   string
 	Present func() bool
-	// Connect registers the mesh. exe is the absolute path to this binary and
-	// node is the mesh node the harness should act as.
 	Connect func(exe, node string) Result
 }
 
@@ -65,7 +62,6 @@ func exists(p string) bool {
 	return err == nil
 }
 
-// serverEntry is the tool-server definition nearly every harness shares.
 func serverEntry(exe, node string) map[string]any {
 	return map[string]any{
 		"command": exe,
@@ -73,8 +69,7 @@ func serverEntry(exe, node string) map[string]any {
 	}
 }
 
-// zedEntry adds the field Zed requires and the others do not. Without
-// "source", Zed ignores the entry.
+// zedEntry adds the "source" field Zed requires (without it Zed silently ignores the entry).
 func zedEntry(exe, node string) map[string]any {
 	e := serverEntry(exe, node)
 	e["source"] = "custom"
@@ -96,8 +91,6 @@ func snippetFor(section, exe, node string, entry func(string, string) map[string
 	return string(b)
 }
 
-// backupOnce saves the original file before the first mesh edit without
-// overwriting an existing pre-mesh backup on subsequent re-runs.
 func backupOnce(path string, original []byte) {
 	bak := path + ".mesh-backup"
 	if exists(bak) || len(original) == 0 {
@@ -106,53 +99,111 @@ func backupOnce(path string, original []byte) {
 	_ = os.WriteFile(bak, original, 0o600)
 }
 
-// mergeJSONServer adds the mesh to a JSON config under the given key path,
-// leaving everything else in the file untouched.
-//
-// It refuses rather than guesses: a file that does not parse is not rewritten.
+func escapePtr(s string) string {
+	s = strings.ReplaceAll(s, "~", "~0")
+	return strings.ReplaceAll(s, "/", "~1")
+}
+
+// resolveWritePath follows an existing symlink so atomic rename updates the
+// symlink target instead of replacing the symlink with a regular file.
+func resolveWritePath(path string) string {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	return path
+}
+
+// mergeJSONServer adds or updates agent-mesh under section in a JSON or JSONC
+// config file, preserving unrelated settings and comments.
 func mergeJSONServer(path string, section string, exe, node string, entry func(string, string) map[string]any) (bool, string, error) {
-	cfg := map[string]any{}
+	writePath := resolveWritePath(path)
+	want := entry(exe, node)
+	wantJSON, err := json.Marshal(want)
+	if err != nil {
+		return false, "", err
+	}
+
 	mode := os.FileMode(0o600)
-	if st, err := os.Stat(path); err == nil {
+	var raw []byte
+	if st, err := os.Stat(writePath); err == nil {
 		mode = st.Mode().Perm()
-		b, rerr := os.ReadFile(path)
+		b, rerr := os.ReadFile(writePath)
 		if rerr != nil {
 			return false, "", rerr
 		}
-		if len(strings.TrimSpace(string(b))) > 0 {
-			if err := json.Unmarshal(b, &cfg); err != nil {
-				return false, "", fmt.Errorf("%s is not plain JSON this can edit safely", filepath.Base(path))
-			}
-		}
-		backupOnce(path, b)
+		raw = b
 	} else if !os.IsNotExist(err) {
 		return false, "", err
 	}
 
-	var servers map[string]any
-	if raw, ok := cfg[section]; ok && raw != nil {
-		m, ok := raw.(map[string]any)
-		if !ok {
+	// Brand-new or empty file: write clean JSON directly.
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		out, err := json.MarshalIndent(map[string]any{
+			section: map[string]any{"agent-mesh": want},
+		}, "", "  ")
+		if err != nil {
+			return false, "", err
+		}
+		if err := config.WriteAtomic(writePath, append(out, '\n'), mode); err != nil {
+			return false, "", err
+		}
+		return true, path, nil
+	}
+
+	// Existing file: parse as HuJSON (JSON + comments + trailing commas) so
+	// comments survive intact, and refuse syntactically invalid files.
+	ast, err := hujson.Parse(raw)
+	if err != nil {
+		return false, "", fmt.Errorf("%s could not be parsed safely: %v", filepath.Base(path), err)
+	}
+	if _, ok := ast.Value.(*hujson.Object); !ok {
+		return false, "", fmt.Errorf("%s root is not a JSON object; refusing to overwrite", filepath.Base(path))
+	}
+
+	secPtr := "/" + escapePtr(section)
+	entryPtr := secPtr + "/agent-mesh"
+	secNode := ast.Find(secPtr)
+	if secNode != nil {
+		if _, ok := secNode.Value.(*hujson.Object); !ok {
 			return false, "", fmt.Errorf("%s has a non-object %q field; refusing to overwrite", filepath.Base(path), section)
 		}
-		servers = m
-	} else {
-		servers = map[string]any{}
+		if cur := ast.Find(entryPtr); cur != nil {
+			c := cur.Clone()
+			c.Standardize()
+			var got any
+			if json.Unmarshal(c.Pack(), &got) == nil {
+				gotJSON, _ := json.Marshal(got)
+				if string(gotJSON) == string(wantJSON) {
+					return false, path, nil
+				}
+			}
+		}
 	}
-	before, _ := json.Marshal(servers["agent-mesh"])
-	servers["agent-mesh"] = entry(exe, node)
-	after, _ := json.Marshal(servers["agent-mesh"])
-	cfg[section] = servers
 
-	out, err := json.MarshalIndent(cfg, "", "  ")
+	var ops []map[string]any
+	if secNode == nil {
+		ops = []map[string]any{{"op": "add", "path": secPtr, "value": map[string]any{"agent-mesh": want}}}
+	} else {
+		ops = []map[string]any{{"op": "add", "path": entryPtr, "value": want}}
+	}
+	patchBytes, err := json.Marshal(ops)
 	if err != nil {
 		return false, "", err
 	}
-	if err := config.WriteAtomic(path, append(out, '\n'), mode); err != nil {
+	if err := ast.Patch(patchBytes); err != nil {
+		return false, "", fmt.Errorf("patching %s: %w", filepath.Base(path), err)
+	}
+	ast.Format()
+	out := ast.Pack()
+	if len(out) == 0 || out[len(out)-1] != '\n' {
+		out = append(out, '\n')
+	}
+
+	backupOnce(writePath, raw)
+	if err := config.WriteAtomic(writePath, out, mode); err != nil {
 		return false, "", err
 	}
-	changed := string(before) != string(after)
-	return changed, path, nil
+	return true, path, nil
 }
 
 func jsonTarget(name, label, section string, paths func() string, entry func(string, string) map[string]any) Target {
@@ -181,9 +232,10 @@ func jsonTarget(name, label, section string, paths func() string, entry func(str
 	}
 }
 
-// Targets are the harnesses this machine might have.
+// Targets returns the supported local agent harnesses.
 func Targets() []Target {
 	return []Target{
+		antigravityTarget(),
 		claudeCode(),
 		jsonTarget("claude-desktop", "Claude Desktop", "mcpServers", claudeDesktopConfig, nil),
 		codexTarget(),

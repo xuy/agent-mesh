@@ -98,6 +98,17 @@ func (l launchd) Uninstall(name string) error {
 	return nil
 }
 
+func (l launchd) Restart(name string) error {
+	if err := config.ValidateNodeName(name); err != nil {
+		return err
+	}
+	target := domain() + "/" + label(name)
+	if out, err := exec.Command("launchctl", "kickstart", "-k", target).CombinedOutput(); err != nil {
+		return fmt.Errorf("launchctl kickstart: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func (l launchd) Status(name string) (string, error) {
 	if err := config.ValidateNodeName(name); err != nil {
 		return "", err

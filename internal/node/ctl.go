@@ -64,6 +64,7 @@ type Status struct {
 	Online  int    `json:"online"`
 	Uptime  string `json:"uptime"`
 	PID     int    `json:"pid"`
+	Version string `json:"version,omitempty"`
 
 	// Key is this node's own public key, so `mesh id` can show a fingerprint
 	// for someone to read out to whoever is adding them.
@@ -302,6 +303,7 @@ func (n *Node) status() *Status {
 		Adapter: n.ad.Kind(), Blob: blob, HubUp: n.HubUp(),
 		Peers: len(peers), Online: online,
 		Uptime: time.Since(n.started).Round(time.Second).String(), PID: os.Getpid(),
+		Version: n.version,
 	}
 }
 

@@ -303,6 +303,15 @@ func cmdStatus(args []string) error {
 	}
 	fmt.Printf("name     %s\nmesh     %s\nagent    %s\nanswers  %s\nreachable via %s\nhub      %s\npeers    %d (%d online)\nuptime   %s\npid      %d\n",
 		s.Name, s.Mesh, s.Agent, s.Adapter, reach, hub, s.Peers, s.Online, s.Uptime, s.PID)
+	curVer := versionString()
+	switch {
+	case s.Version == "":
+		fmt.Printf("version  (older build; CLI is %s -- run `mesh restart`)\n", curVer)
+	case s.Version != curVer:
+		fmt.Printf("version  %s (CLI is %s -- run `mesh restart`)\n", s.Version, curVer)
+	default:
+		fmt.Printf("version  %s\n", s.Version)
+	}
 	return nil
 }
 

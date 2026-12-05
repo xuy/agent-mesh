@@ -43,10 +43,11 @@ const (
 
 // Node is a running agent on the mesh.
 type Node struct {
-	cfg  config.Node
-	mesh config.Mesh
-	id   *ident.Identity
-	logf func(string, ...any)
+	cfg     config.Node
+	mesh    config.Mesh
+	id      *ident.Identity
+	logf    func(string, ...any)
+	version string
 
 	srv     *tailcat.Server
 	ad      adapter.Adapter
@@ -98,6 +99,9 @@ type Node struct {
 	waitersMu sync.Mutex
 	waiters   map[chan wire.Envelope]struct{}
 }
+
+// SetVersion records the build version reported by `mesh status` and `mesh doctor`.
+func (n *Node) SetVersion(v string) { n.version = v }
 
 // Exit returns a channel that receives an exit code when the node requests a
 // clean daemon shutdown (via `mesh down` or relay loss).

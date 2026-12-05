@@ -192,6 +192,17 @@ func (s schtasks) Uninstall(name string) error {
 	return nil
 }
 
+func (s schtasks) Restart(name string) error {
+	if err := config.ValidateNodeName(name); err != nil {
+		return err
+	}
+	_ = exec.Command("schtasks", "/End", "/TN", taskName(name)).Run()
+	if out, err := exec.Command("schtasks", "/Run", "/TN", taskName(name)).CombinedOutput(); err != nil {
+		return fmt.Errorf("schtasks run: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func (s schtasks) Status(name string) (string, error) {
 	if err := config.ValidateNodeName(name); err != nil {
 		return "", err

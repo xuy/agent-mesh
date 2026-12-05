@@ -4,8 +4,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -147,12 +149,87 @@ func youngDaemon(uptime string) bool {
 	return err == nil && d < time.Minute
 }
 
+func isTTY(f *os.File) bool {
+	st, err := f.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
+}
+
+func copyToClipboard(text string) error {
+	var candidates [][]string
+	switch runtime.GOOS {
+	case "darwin":
+		candidates = [][]string{{"pbcopy"}}
+	case "windows":
+		candidates = [][]string{{"clip"}}
+	default:
+		candidates = [][]string{{"wl-copy"}, {"xclip", "-selection", "clipboard"}, {"xsel", "--clipboard", "--input"}}
+	}
+	for _, argv := range candidates {
+		if _, err := exec.LookPath(argv[0]); err != nil {
+			continue
+		}
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Stdin = strings.NewReader(text)
+		return cmd.Run()
+	}
+	return fmt.Errorf("no clipboard tool found")
+}
+
+func installOneLiner(inv string) string {
+	return "curl -fsSL https://raw.githubusercontent.com/xuy/agent-mesh/main/install.sh | sh -s -- --join --invite " + inv
+}
+
+func windowsOneLiner(inv string) string {
+	return "irm https://raw.githubusercontent.com/xuy/agent-mesh/main/install.ps1 | iex; mesh join --invite " + inv + "; mesh connect"
+}
+
+func agentJoinPrompt(inv string) string {
+	return fmt.Sprintf(`Join my agent-mesh network by running:
+  %s
+(On Windows PowerShell: %s)
+Then run "mesh service install" and check "mesh peers".`, installOneLiner(inv), windowsOneLiner(inv))
+}
+
+func bootstrapOverSSH(target string, m config.Mesh) error {
+	if strings.HasPrefix(target, "-") {
+		return fmt.Errorf("invalid ssh target %q", target)
+	}
+	inv := m.Invite()
+	// Pass the invite inside stdin rather than remote argv so the join key never
+	// appears in remote process listings.
+	script := fmt.Sprintf(`set -eu
+INVITE='%s'
+export PATH="$HOME/.local/bin:$PATH"
+if ! command -v mesh >/dev/null 2>&1; then
+  curl -fsSL https://raw.githubusercontent.com/xuy/agent-mesh/main/install.sh | sh
+fi
+mesh join --invite "$INVITE"
+mesh connect || true
+mesh service install || true
+`, inv)
+
+	fmt.Printf("bootstrapping %s into mesh %q over ssh...\n", target, m.Name)
+	cmd := exec.Command("ssh", target, "sh", "-s")
+	cmd.Stdin = strings.NewReader(script)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("ssh bootstrap on %s failed: %w", target, err)
+	}
+	return nil
+}
+
 func cmdInvite(args []string) error {
 	fs := flag.NewFlagSet("invite", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "machine-readable output")
 	lan := fs.Bool("lan", false, "hand the invite over the local network, so the other machine only needs a short code")
 	minutes := fs.Int("minutes", 10, "how long the code stays valid")
-	fs.Parse(args)
+	raw := fs.Bool("raw", false, "print only the raw invite string")
+	cmdOnly := fs.Bool("cmd", false, "print only the one-line install+join command")
+	prompt := fs.Bool("prompt", false, "print a pasteable prompt for an agent on another machine")
+	copyClip := fs.Bool("copy", false, "copy the invite command/prompt to the clipboard")
+	sshTarget := fs.String("ssh", "", "install and join a remote machine directly over ssh (user@host)")
+	fs.Parse(hoistFlags(fs, args))
 
 	m, err := config.LoadMesh()
 	if err != nil {
@@ -161,22 +238,75 @@ func cmdInvite(args []string) error {
 	if m.Hub == "" {
 		return fmt.Errorf("mesh %q has no address yet -- run `mesh join` or `mesh up` at least once", m.Name)
 	}
+	if *sshTarget != "" {
+		return bootstrapOverSSH(*sshTarget, m)
+	}
 	if *lan {
 		if *minutes <= 0 {
 			return fmt.Errorf("--minutes must be positive (got %d)", *minutes)
 		}
-		return offerOnLAN(m, time.Duration(*minutes)*time.Minute)
+		return offerOnLAN(m, time.Duration(*minutes)*time.Minute, *copyClip)
 	}
+	inv := m.Invite()
+	oneLine := installOneLiner(inv)
+	ap := agentJoinPrompt(inv)
 	if *asJSON {
-		return printJSON(map[string]string{"mesh": m.Name, "invite": m.Invite()})
+		return printJSON(map[string]string{
+			"mesh":   m.Name,
+			"invite": inv,
+			"cmd":    oneLine,
+			"prompt": ap,
+		})
 	}
-	fmt.Println(m.Invite())
+	if *prompt {
+		fmt.Println(ap)
+		if *copyClip {
+			if err := copyToClipboard(ap); err == nil {
+				fmt.Fprintln(os.Stderr, "(copied prompt to clipboard)")
+			}
+		}
+		return nil
+	}
+	if *cmdOnly {
+		fmt.Println(oneLine)
+		if *copyClip {
+			if err := copyToClipboard(oneLine); err == nil {
+				fmt.Fprintln(os.Stderr, "(copied command to clipboard)")
+			}
+		}
+		return nil
+	}
+	// Non-interactive stdout (pipes, scripts, $(mesh invite)) always gets the
+	// raw invite token so existing automation keeps working.
+	if *raw || !isTTY(os.Stdout) {
+		fmt.Println(inv)
+		if *copyClip {
+			_ = copyToClipboard(inv)
+		}
+		return nil
+	}
+
+	fmt.Printf("Invite for mesh %q (secret -- carries the join key):\n\n", m.Name)
+	fmt.Println("macOS / Linux (install + join + connect):")
+	fmt.Printf("  %s\n\n", oneLine)
+	fmt.Println("Windows (PowerShell):")
+	fmt.Printf("  %s\n\n", windowsOneLiner(inv))
+	fmt.Println("Or:  mesh invite --prompt --copy    (paste into any remote agent)")
+	fmt.Println("     mesh invite --ssh user@host    (push directly over SSH, zero copying)")
+	fmt.Println("     mesh invite --lan              (8-character LAN pairing code)")
+	fmt.Println("     mesh invite --raw              (invite token only)")
+	if *copyClip {
+		if err := copyToClipboard(oneLine); err == nil {
+			fmt.Println("\n(copied macOS/Linux command to clipboard)")
+		} else {
+			fmt.Fprintf(os.Stderr, "\nnote: could not copy to clipboard: %v\n", err)
+		}
+	}
 	return nil
 }
 
-// offerOnLAN publishes the invite on the local network under a short code, so
-// nobody has to carry a long string between two machines they are standing at.
-func offerOnLAN(m config.Mesh, ttl time.Duration) error {
+// offerOnLAN publishes the invite on the local network under a short code.
+func offerOnLAN(m config.Mesh, ttl time.Duration, copyClip bool) error {
 	code := pair.NewCode()
 	o, err := pair.Offer(m, code, func(f string, a ...any) { fmt.Printf(f+"\n", a...) })
 	if err != nil {
@@ -184,11 +314,17 @@ func offerOnLAN(m config.Mesh, ttl time.Duration) error {
 	}
 	defer o.Close()
 
+	joinCmd := fmt.Sprintf("mesh join --lan --code %s", code)
 	fmt.Printf("Mesh %q is offering an invite on this network for %s.\n\n", m.Name, ttl)
 	fmt.Println("On the other machine, run:")
-	fmt.Printf("\n    mesh join --lan --code %s\n\n", code)
-	fmt.Println("That is the whole thing to carry across. If the two machines cannot")
-	fmt.Println("find each other, add --from <this machine's IP> on the other side.")
+	fmt.Printf("\n    %s\n\n", joinCmd)
+	if copyClip {
+		if err := copyToClipboard(joinCmd); err == nil {
+			fmt.Println("(copied command to clipboard)")
+		}
+	}
+	fmt.Println("Or simply run `mesh join` there and enter the code when prompted.")
+	fmt.Println("If the two machines cannot find each other, add --from <this machine's IP>.")
 	fmt.Printf("\nWaiting...\n")
 
 	sig := make(chan os.Signal, 1)
@@ -254,6 +390,16 @@ func cmdDoctor(args []string) error {
 	}
 	s := r.Status
 	ok("daemon running, pid %d, up %s", s.PID, s.Uptime)
+
+	curVer := versionString()
+	switch {
+	case s.Version == "":
+		bad("daemon is running an older build (binary is %s).  run: mesh restart", curVer)
+	case s.Version != curVer:
+		bad("daemon is running %s, binary is %s.  run: mesh restart", s.Version, curVer)
+	default:
+		ok("daemon version %s", s.Version)
+	}
 
 	// The check that would have caught a node alive on its own machine and
 	// unreachable from every other one. `mesh ping` cannot: tailcat answers

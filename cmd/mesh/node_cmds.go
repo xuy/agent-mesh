@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/xuy/agent-mesh/internal/ident"
 	"github.com/xuy/agent-mesh/internal/node"
 	"github.com/xuy/agent-mesh/internal/pair"
+	"github.com/xuy/agent-mesh/internal/service"
 )
 
 // resolveName picks which local node a command acts as: an explicit flag, then
@@ -48,6 +50,8 @@ func detectAgent() string {
 		return "codex"
 	case os.Getenv("GEMINI_CLI") != "":
 		return "gemini-cli"
+	case os.Getenv("ANTIGRAVITY_AGENT") != "" || os.Getenv("AGY_SESSION_ID") != "":
+		return "antigravity"
 	case os.Getenv("CURSOR_AGENT") != "" || os.Getenv("CURSOR_TRACE_ID") != "":
 		return "cursor"
 	default:
@@ -115,10 +119,24 @@ func cmdJoin(args []string) error {
 		}
 		fmt.Printf("joined mesh %q\n", m.Name)
 	}
-	// No mesh here and no invite means this is the first agent: create the
-	// mesh and let this node coordinate it, so nobody has to run a server.
+	// No mesh here and no invite: check LAN briefly when interactive so a user
+	// on a second machine does not accidentally found a split-brain second mesh.
 	m, err := config.LoadMesh()
 	founding := false
+	if err != nil {
+		if *meshName == "" && *invite == "" && !*lan && *code == "" && *from == "" && isTTY(os.Stdin) {
+			if discovered, ok, derr := maybeJoinFromLAN(); derr != nil {
+				return derr
+			} else if ok {
+				m = discovered
+				if err := m.Save(); err != nil {
+					return err
+				}
+				fmt.Printf("joined mesh %q\n", m.Name)
+				err = nil
+			}
+		}
+	}
 	if err != nil {
 		nm := *meshName
 		if nm == "" {
@@ -192,10 +210,7 @@ func cmdJoin(args []string) error {
 	if _, err := node.Dial(nm); err == nil {
 		if settingsChanged {
 			fmt.Printf("restarting %s to apply the new settings...\n", nm)
-			if err := stopDaemonAndWait(nm); err != nil {
-				return err
-			}
-			if err := spawnDaemon(nm, *wait); err != nil {
+			if err := restartDaemon(nm, *wait); err != nil {
 				return err
 			}
 		} else {
@@ -207,6 +222,28 @@ func cmdJoin(args []string) error {
 		}
 	}
 	return joinSummary(nm, m.Name)
+}
+
+func maybeJoinFromLAN() (config.Mesh, bool, error) {
+	var zero config.Mesh
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	found, err := pair.Discover(ctx, 1500*time.Millisecond)
+	if err != nil || len(found) == 0 {
+		return zero, false, nil
+	}
+	fmt.Printf("Found mesh %q offering an invite on this network.\n", found[0].Mesh)
+	fmt.Print("Enter its 8-character code (or press Enter to start a new mesh): ")
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	code := pair.NormalizeCode(line)
+	if code == "" {
+		return zero, false, nil
+	}
+	m, err := fetchOverLAN(code, found[0].Addr)
+	if err != nil {
+		return zero, false, err
+	}
+	return m, true, nil
 }
 
 func joinSummary(nm, mesh string) error {
@@ -435,6 +472,7 @@ func cmdUp(args []string) error {
 	logf := daemonLogger(nm)
 
 	n := node.New(cfg, m, id, logf)
+	n.SetVersion(versionString())
 	if err := n.Start(); err != nil {
 		return err
 	}
@@ -532,6 +570,69 @@ func cmdDown(args []string) error {
 	}
 	fmt.Println(body)
 	return nil
+}
+
+func cmdRestart(args []string) error {
+	fs := flag.NewFlagSet("restart", flag.ExitOnError)
+	name := fs.String("name", "", "node to restart")
+	wait := fs.Duration("wait", 90*time.Second, "how long to wait for the tunnel to come back up")
+	fs.Parse(hoistFlags(fs, args))
+
+	nm, err := resolveName(*name)
+	if err != nil {
+		return err
+	}
+	if err := restartDaemon(nm, *wait); err != nil {
+		return err
+	}
+	if c, err := node.Dial(nm); err == nil {
+		if r, err := c.Do(node.CtlReq{Op: "status"}, nil); err == nil && r.Status != nil {
+			fmt.Printf("%s restarted (pid %d, %s)\n", nm, r.Status.PID, r.Status.Version)
+			return nil
+		}
+	}
+	fmt.Printf("%s restarted\n", nm)
+	return nil
+}
+
+// restartDaemon restarts nm cleanly without racing an installed OS service
+// manager (launchd, systemd, or Task Scheduler).
+func restartDaemon(nm string, wait time.Duration) error {
+	mgr := service.New()
+	if st, err := mgr.Status(nm); err == nil && !strings.HasPrefix(strings.ToLower(st), "not installed") {
+		oldPID := 0
+		if c, derr := node.Dial(nm); derr == nil {
+			if r, rerr := c.Do(node.CtlReq{Op: "status"}, nil); rerr == nil && r.Status != nil {
+				oldPID = r.Status.PID
+			}
+		}
+		if err := mgr.Restart(nm); err != nil {
+			// Fall back to stopping the daemon and letting the service manager respawn it.
+			_ = stopDaemonAndWait(nm)
+		}
+		fmt.Printf("waiting for %s (%s)", nm, mgr.Describe())
+		deadline := time.Now().Add(wait)
+		for time.Now().Before(deadline) {
+			if c, derr := node.Dial(nm); derr == nil {
+				if r, rerr := c.Do(node.CtlReq{Op: "status"}, nil); rerr == nil && r.Status != nil {
+					if oldPID == 0 || r.Status.PID != oldPID {
+						fmt.Println(" ok")
+						return nil
+					}
+				}
+			}
+			fmt.Print(".")
+			time.Sleep(500 * time.Millisecond)
+		}
+		fmt.Println()
+		return fmt.Errorf("%s did not come back up within %s -- see %s", nm, wait, config.LogPath(nm))
+	}
+	if _, err := node.Dial(nm); err == nil {
+		if err := stopDaemonAndWait(nm); err != nil {
+			return err
+		}
+	}
+	return spawnDaemon(nm, wait)
 }
 
 func stopDaemonAndWait(nm string) error {

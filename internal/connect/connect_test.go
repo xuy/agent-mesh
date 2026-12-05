@@ -71,14 +71,41 @@ func TestRegisteringTwiceIsIdempotent(t *testing.T) {
 	}
 }
 
-// The rule that matters most: a config we cannot parse is never rewritten.
-// Corrupting someone's editor config to save them a paste is not a trade worth
-// making.
+// JSONC configs (with // comments) are updated while keeping user comments intact.
+func TestJSONCCommentsArePreserved(t *testing.T) {
+	h := sandbox(t)
+	p := filepath.Join(h, ".cursor", "mcp.json")
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	original := "{\n  // keep this comment\n  \"mcpServers\": {}\n}\n"
+	os.WriteFile(p, []byte(original), 0o600)
+
+	changed, _, err := mergeJSONServer(p, "mcpServers", "/bin/mesh", "master", serverEntry)
+	if err != nil {
+		t.Fatalf("JSONC with comments should parse and merge cleanly: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected change on first merge")
+	}
+	after, _ := os.ReadFile(p)
+	if !strings.Contains(string(after), "// keep this comment") {
+		t.Fatalf("comment was lost:\n%s", after)
+	}
+	if !strings.Contains(string(after), `"agent-mesh"`) {
+		t.Fatalf("agent-mesh was not added:\n%s", after)
+	}
+	// Second run must be a no-op.
+	changed2, _, err := mergeJSONServer(p, "mcpServers", "/bin/mesh", "master", serverEntry)
+	if err != nil || changed2 {
+		t.Fatalf("second JSONC run should be idempotent, got changed=%v err=%v", changed2, err)
+	}
+}
+
+// A genuinely unparseable config is never rewritten.
 func TestAConfigWeCannotParseIsLeftUntouched(t *testing.T) {
 	h := sandbox(t)
 	p := filepath.Join(h, ".cursor", "mcp.json")
 	os.MkdirAll(filepath.Dir(p), 0o755)
-	original := "{\n  // a comment, which is not plain JSON\n  \"mcpServers\": {}\n}\n"
+	original := "{\n  \"mcpServers\": [broken\n"
 	os.WriteFile(p, []byte(original), 0o644)
 
 	if _, _, err := mergeJSONServer(p, "mcpServers", "/bin/mesh", "master", serverEntry); err == nil {
@@ -192,7 +219,7 @@ func TestZedManualSnippetUsesContextServersAndSource(t *testing.T) {
 	sandbox(t)
 	p := zedConfig()
 	os.MkdirAll(filepath.Dir(p), 0o755)
-	os.WriteFile(p, []byte("{\n  // comment\n}\n"), 0o600)
+	os.WriteFile(p, []byte("{\n  \"context_servers\": [invalid\n"), 0o600)
 
 	var zed Target
 	for _, tgt := range Targets() {
@@ -203,7 +230,7 @@ func TestZedManualSnippetUsesContextServersAndSource(t *testing.T) {
 	}
 	res := zed.Connect("/bin/mesh", "master")
 	if res.Done {
-		t.Fatal("expected JSONC file to be left untouched")
+		t.Fatal("expected broken JSON file to be left untouched")
 	}
 	if !strings.Contains(res.Manual, `"context_servers"`) || !strings.Contains(res.Manual, `"source": "custom"`) {
 		t.Fatalf("Zed manual snippet is wrong:\n%s", res.Manual)

@@ -48,14 +48,12 @@ mesh invite --lan        # prints an 8-character pairing code
 mesh join --name builder --lan --code M5TQ6692
 ```
 
-Across networks:
+Across networks (prints ready-to-paste one-liners; `--prompt --copy` for pasting into a remote agent; `--ssh user@host` for zero-copy SSH bootstrap):
 
 ```sh
-# On an existing member:
-mesh invite              # prints a secret invite string
-
-# On the new machine:
-mesh join --name builder --invite <string>
+mesh invite                      # copy-pasteable install + join one-liners
+mesh invite --prompt --copy      # paste directly into any remote agent
+mesh invite --ssh user@host      # install, join, connect, and enable service over SSH
 ```
 
 One-line install + join + harness registration (macOS/Linux):
@@ -97,7 +95,7 @@ mesh connect --list   # detect installed harnesses
 mesh connect          # register MCP server and install the join-mesh skill
 ```
 
-Supported harnesses: Claude Code, Claude Desktop, Codex CLI / ChatGPT Desktop, Cursor, Gemini CLI, Zed, opencode, and OpenClaw. Unparseable or commented configs are never overwritten; a snippet is printed instead.
+Supported harnesses: Antigravity, Claude Code, Claude Desktop, Codex CLI / ChatGPT Desktop, Cursor, Gemini CLI, Zed, opencode, and OpenClaw. JSON and JSONC configs (including `opencode.jsonc` and Zed `settings.json`) are updated atomically while preserving comments.
 
 ## Commands
 
@@ -114,7 +112,7 @@ Supported harnesses: Claude Code, Claude Desktop, Codex CLI / ChatGPT Desktop, C
 | `mesh id` / `verify <peer>` / `forget <peer>` | Key fingerprints, verification, and key reset |
 | `mesh log` / `ping <peer>` / `status` / `doctor` | Audit log, path/latency check, node status, diagnostics |
 | `mesh connect` / `install-skill` / `mcp` | Harness registration, skill installation, stdio MCP server |
-| `mesh service [install\|uninstall\|status]` | OS service registration |
+| `mesh service [install\|uninstall\|status]` / `restart` | OS service registration and service-aware daemon restart |
 | `mesh guide` | Runtime reference with live roster |
 
 ## Security model
