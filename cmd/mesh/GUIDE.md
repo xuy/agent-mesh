@@ -13,9 +13,9 @@ nothing else to learn.
 
     mesh ask <peer> "your question"
 
-It blocks until the peer answers and prints the answer on stdout. The peer's
-progress, if any, goes to stderr, so `mesh ask ... 2>/dev/null` gives you only
-the answer. Add `--json` for a structured result.
+It blocks until the peer answers and prints the answer on stdout. Add
+`--stream` to print peer progress to stderr while it works, or `--json` for a
+structured result.
 
 If the exchange has more than one turn, pass the same `--thread` each time and
 the peer keeps its context:

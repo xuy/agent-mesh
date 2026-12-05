@@ -1,6 +1,8 @@
 package service
 
 import (
+	"bytes"
+	"encoding/xml"
 	"fmt"
 	"os"
 	"os/exec"
@@ -24,10 +26,26 @@ func plistPath(name string) string {
 
 func domain() string { return "gui/" + strconv.Itoa(os.Getuid()) }
 
+func escapeXML(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
 func (l launchd) Install(name, exe string) error {
+	if err := config.ValidateNodeName(name); err != nil {
+		return err
+	}
 	log := config.LogPath(name)
 	if err := os.MkdirAll(filepath.Dir(log), 0o700); err != nil {
 		return err
+	}
+	var envEntries strings.Builder
+	fmt.Fprintf(&envEntries, "    <key>MESH_HOME</key><string>%s</string>\n", escapeXML(config.Home()))
+	if pathEnv := os.Getenv("PATH"); pathEnv != "" {
+		// launchd defaults PATH to /usr/bin:/bin:/usr/sbin:/sbin, which hides
+		// Homebrew, ~/.local/bin, and agent CLIs used by --exec/--notify.
+		fmt.Fprintf(&envEntries, "    <key>PATH</key><string>%s</string>\n", escapeXML(pathEnv))
 	}
 	// KeepAlive is what makes this self-healing: launchd restarts the daemon
 	// if it exits for any reason, including a crash.
@@ -43,7 +61,8 @@ func (l launchd) Install(name, exe string) error {
     <string>--foreground</string>
   </array>
   <key>EnvironmentVariables</key>
-  <dict><key>MESH_HOME</key><string>%s</string></dict>
+  <dict>
+%s  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
@@ -51,7 +70,7 @@ func (l launchd) Install(name, exe string) error {
   <key>StandardErrorPath</key><string>%s</string>
 </dict>
 </plist>
-`, label(name), exe, name, config.Home(), log, log)
+`, escapeXML(label(name)), escapeXML(exe), escapeXML(name), envEntries.String(), escapeXML(log), escapeXML(log))
 
 	p := plistPath(name)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -61,7 +80,7 @@ func (l launchd) Install(name, exe string) error {
 		return err
 	}
 	// Replace any previous registration rather than failing on it.
-	exec.Command("launchctl", "bootout", domain()+"/"+label(name)).Run()
+	_ = exec.Command("launchctl", "bootout", domain()+"/"+label(name)).Run()
 	if out, err := exec.Command("launchctl", "bootstrap", domain(), p).CombinedOutput(); err != nil {
 		return fmt.Errorf("launchctl refused the service: %v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -69,7 +88,10 @@ func (l launchd) Install(name, exe string) error {
 }
 
 func (l launchd) Uninstall(name string) error {
-	exec.Command("launchctl", "bootout", domain()+"/"+label(name)).Run()
+	if err := config.ValidateNodeName(name); err != nil {
+		return err
+	}
+	_ = exec.Command("launchctl", "bootout", domain()+"/"+label(name)).Run()
 	if err := os.Remove(plistPath(name)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -77,6 +99,9 @@ func (l launchd) Uninstall(name string) error {
 }
 
 func (l launchd) Status(name string) (string, error) {
+	if err := config.ValidateNodeName(name); err != nil {
+		return "", err
+	}
 	if _, err := os.Stat(plistPath(name)); os.IsNotExist(err) {
 		return "not installed", nil
 	}

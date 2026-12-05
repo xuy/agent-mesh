@@ -28,8 +28,7 @@ type Manager interface {
 // New returns the manager for this platform.
 func New() Manager { return newManager() }
 
-// Executable returns the path to install, resolving symlinks so the service
-// keeps working after the binary is replaced through a link.
+// Executable returns the path to the running binary.
 func Executable() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {

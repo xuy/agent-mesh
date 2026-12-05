@@ -9,7 +9,7 @@ import (
 // a command-line flag -- which is the whole reason this backend builds XML
 // rather than calling schtasks with /SC ONLOGON.
 func TestTaskXMLCarriesTheSettingsWithNoFlag(t *testing.T) {
-	doc, err := taskXML(`GPU2\xulea`, `C:\Users\xulea\.local\bin\mesh.exe`, "windows")
+	doc, err := taskXML(`HOST\alice`, `C:\Users\alice\.local\bin\mesh.exe`, "windows")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +32,7 @@ func TestTaskXMLCarriesTheSettingsWithNoFlag(t *testing.T) {
 		"<RestartOnFailure>",
 		// A logon trigger scoped to one user is what installs unelevated.
 		"<LogonTrigger>",
-		`<UserId>GPU2\xulea</UserId>`,
+		`<UserId>HOST\alice</UserId>`,
 	} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("task definition is missing %s", want)

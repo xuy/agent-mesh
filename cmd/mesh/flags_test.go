@@ -56,11 +56,35 @@ func TestUnknownDashTokenStaysInTheQuestion(t *testing.T) {
 
 func TestDoubleDashEndsFlagParsing(t *testing.T) {
 	fs, timeout, _ := newAskFlags()
-	fs.Parse(hoistFlags(fs, []string{"opencode", "--", "--timeout", "is", "a", "flag"}))
+	if err := fs.Parse(hoistFlags(fs, []string{"opencode", "--", "--timeout", "is", "a", "flag"})); err != nil {
+		t.Fatal(err)
+	}
 	if *timeout != 5*time.Minute {
 		t.Errorf("a flag after -- was applied: %v", *timeout)
 	}
 	if want := []string{"opencode", "--timeout", "is", "a", "flag"}; !reflect.DeepEqual(fs.Args(), want) {
 		t.Errorf("positionals wrong: %v want %v", fs.Args(), want)
+	}
+}
+
+func TestLeadingDashPositionalAfterDoubleDash(t *testing.T) {
+	fs, _, _ := newAskFlags()
+	if err := fs.Parse(hoistFlags(fs, []string{"--", "--timeout", "foo"})); err != nil {
+		t.Fatalf("leading-dash positional after -- failed: %v", err)
+	}
+	if want := []string{"--timeout", "foo"}; !reflect.DeepEqual(fs.Args(), want) {
+		t.Errorf("positionals wrong: %v want %v", fs.Args(), want)
+	}
+}
+
+func TestTimeoutSecondsRoundsUpSubSecond(t *testing.T) {
+	if s, err := timeoutSeconds(500 * time.Millisecond); err != nil || s != 1 {
+		t.Fatalf("500ms -> (%d, %v), want (1, nil)", s, err)
+	}
+	if _, err := timeoutSeconds(0); err == nil {
+		t.Fatal("0s should be rejected")
+	}
+	if _, err := timeoutSeconds(-time.Second); err == nil {
+		t.Fatal("negative duration should be rejected")
 	}
 }

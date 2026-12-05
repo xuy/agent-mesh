@@ -5,8 +5,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 
+	"github.com/xuy/agent-mesh/internal/config"
 	"github.com/xuy/agent-mesh/internal/connect"
 	"github.com/xuy/agent-mesh/internal/service"
 )
@@ -19,19 +22,34 @@ var skillText string
 // starts on this machine can already reach its peers.
 func cmdInstallSkill(args []string) error {
 	fs := flag.NewFlagSet("install-skill", flag.ExitOnError)
-	dir := fs.String("dir", "", "install into this skills directory instead of the defaults")
+	dir := fs.String("dir", "", "install into this skills directory instead of the detected harness defaults")
 	print := fs.Bool("print", false, "write the skill to stdout and install nothing")
+	asJSON := fs.Bool("json", false, "machine-readable output")
 	fs.Parse(hoistFlags(fs, args))
 
 	if *print {
 		fmt.Print(skillText)
 		return nil
 	}
+	var installed []string
+	var err error
 	if *dir != "" {
-		return installSkillTo(*dir)
+		var p string
+		p, err = installSkillTo(*dir)
+		if err == nil {
+			installed = []string{p}
+		}
+	} else {
+		installed, err = installSkillFiles("")
 	}
-	if err := installSkillFiles(); err != nil {
+	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return printJSON(map[string]any{"installed": installed})
+	}
+	for _, p := range installed {
+		fmt.Println("installed", p)
 	}
 
 	fmt.Println("\nA new agent session on this machine can now find its peers on its own.")
@@ -51,36 +69,90 @@ func cmdInstallSkill(args []string) error {
 	return nil
 }
 
-// installSkillFiles writes the skill where the harnesses on this machine look.
-func installSkillFiles() error {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-	claudeSkills := filepath.Join(home, ".claude", "skills")
-	if err := installSkillTo(claudeSkills); err != nil {
-		return err
-	}
-	// opencode reads the same format, and machines that use both usually link
-	// the directories rather than keeping two copies; follow that.
-	oc := filepath.Join(home, ".config", "opencode", "skills")
-	if st, err := os.Stat(oc); err == nil && st.IsDir() {
-		link := filepath.Join(oc, "join-mesh")
-		if _, err := os.Lstat(link); err != nil {
-			os.Symlink(filepath.Join(claudeSkills, "join-mesh"), link)
-		}
-	}
-	return nil
+type skillLocation struct {
+	target    string
+	detectDir string
+	bin       string
+	skillsDir string
 }
 
-func installSkillTo(dir string) error {
+func skillLocations(home string) []skillLocation {
+	xdg := os.Getenv("XDG_CONFIG_HOME")
+	if xdg == "" {
+		if runtime.GOOS == "windows" {
+			if d := os.Getenv("APPDATA"); d != "" {
+				xdg = d
+			}
+		}
+		if xdg == "" {
+			xdg = filepath.Join(home, ".config")
+		}
+	}
+	return []skillLocation{
+		{target: "agents", detectDir: filepath.Join(home, ".agents"), skillsDir: filepath.Join(home, ".agents", "skills")},
+		{target: "claude-code", detectDir: filepath.Join(home, ".claude"), bin: "claude", skillsDir: filepath.Join(home, ".claude", "skills")},
+		{target: "codex", detectDir: filepath.Join(home, ".codex"), bin: "codex", skillsDir: filepath.Join(home, ".codex", "skills")},
+		{target: "gemini-cli", detectDir: filepath.Join(home, ".gemini"), bin: "gemini", skillsDir: filepath.Join(home, ".gemini", "skills")},
+		{target: "cursor", detectDir: filepath.Join(home, ".cursor"), skillsDir: filepath.Join(home, ".cursor", "skills")},
+		{target: "opencode", detectDir: filepath.Join(xdg, "opencode"), bin: "opencode", skillsDir: filepath.Join(xdg, "opencode", "skills")},
+	}
+}
+
+func dirExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
+// installSkillFiles writes join-mesh/SKILL.md into the skills directories of
+// detected harnesses on this machine (or the vendor-neutral ~/.agents/skills if
+// no harness directory exists yet). It returns the written paths silently so
+// callers like `mesh connect --json` keep stdout clean.
+func installSkillFiles(only string) ([]string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	locs := skillLocations(home)
+	var chosen []skillLocation
+	for _, loc := range locs {
+		if only != "" {
+			if loc.target == only {
+				chosen = append(chosen, loc)
+			}
+			continue
+		}
+		present := dirExists(loc.detectDir)
+		if !present && loc.bin != "" {
+			_, berr := exec.LookPath(loc.bin)
+			present = berr == nil
+		}
+		if present {
+			chosen = append(chosen, loc)
+		}
+	}
+	if len(chosen) == 0 && only == "" {
+		// No known harness dir yet: write to the vendor-neutral ~/.agents/skills.
+		chosen = append(chosen, locs[0])
+	}
+	var installed []string
+	var firstErr error
+	for _, loc := range chosen {
+		p, err := installSkillTo(loc.skillsDir)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		installed = append(installed, p)
+	}
+	return installed, firstErr
+}
+
+func installSkillTo(dir string) (string, error) {
 	p := filepath.Join(dir, "join-mesh", "SKILL.md")
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
+	if err := config.WriteAtomic(p, []byte(skillText), 0o644); err != nil {
+		return "", err
 	}
-	if err := os.WriteFile(p, []byte(skillText), 0o644); err != nil {
-		return err
-	}
-	fmt.Println("installed", p)
-	return nil
+	return p, nil
 }

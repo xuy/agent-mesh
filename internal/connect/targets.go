@@ -1,20 +1,23 @@
 package connect
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
+
+	"github.com/xuy/agent-mesh/internal/config"
 )
 
-// claudeCode registers with Claude Code through its own CLI where that exists,
-// and falls back to the project-scope config file.
+// claudeCode registers with Claude Code through its own CLI where that exists.
 //
 // Its user config holds session state as well as settings, so this does not
 // edit it: `claude mcp add` is the supported path and knows the file's shape
-// better than we do. Reaching into a tool's state file to save a subprocess is
-// how you corrupt someone's history.
+// better than we do.
 func claudeCode() Target {
 	return Target{
 		Name: "claude-code", Label: "Claude Code",
@@ -24,25 +27,45 @@ func claudeCode() Target {
 		},
 		Connect: func(exe, node string) Result {
 			r := Result{Name: "claude-code", Label: "Claude Code", Present: true}
+			manual := fmt.Sprintf("claude mcp add --scope user agent-mesh -- %s mcp --name %s",
+				strconv.Quote(exe), strconv.Quote(node))
 			if _, err := exec.LookPath("claude"); err != nil {
 				r.Detail = "the `claude` command is not on PATH"
-				r.Manual = "claude mcp add --scope user agent-mesh -- " + exe + " mcp --name " + node
+				r.Manual = manual
 				return r
 			}
 			// Replace any previous registration rather than failing on it.
-			exec.Command("claude", "mcp", "remove", "--scope", "user", "agent-mesh").Run()
-			out, err := exec.Command("claude", "mcp", "add", "--scope", "user",
+			rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = exec.CommandContext(rmCtx, "claude", "mcp", "remove", "--scope", "user", "agent-mesh").Run()
+			rmCancel()
+
+			addCtx, addCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			out, err := exec.CommandContext(addCtx, "claude", "mcp", "add", "--scope", "user",
 				"agent-mesh", "--", exe, "mcp", "--name", node).CombinedOutput()
+			addCancel()
 			if err != nil {
 				r.Detail = strings.TrimSpace(string(out))
-				r.Manual = "claude mcp add --scope user agent-mesh -- " + exe + " mcp --name " + node
+				r.Manual = manual
 				return r
 			}
 			r.Done = true
-			r.Detail = "registered with `claude mcp add`, and the join-mesh skill is installed"
+			r.Detail = "registered with `claude mcp add`"
 			return r
 		},
 	}
+}
+
+func hasTOMLSection(content, header string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[:idx])
+		}
+		if trimmed == header {
+			return true
+		}
+	}
+	return false
 }
 
 // codexTarget registers with the Codex CLI and the ChatGPT desktop app, which
@@ -61,33 +84,30 @@ func codexTarget() Target {
 			block := fmt.Sprintf("\n[mcp_servers.agent-mesh]\ncommand = %q\nargs = [\"mcp\", \"--name\", %q]\n",
 				exe, node)
 			p := path()
-			existing, err := os.ReadFile(p)
-			if err != nil && !os.IsNotExist(err) {
+			mode := os.FileMode(0o600)
+			var existing []byte
+			if st, err := os.Stat(p); err == nil {
+				mode = st.Mode().Perm()
+				b, rerr := os.ReadFile(p)
+				if rerr != nil {
+					r.Detail = rerr.Error()
+					r.Manual = block
+					return r
+				}
+				existing = b
+			} else if !os.IsNotExist(err) {
 				r.Detail = err.Error()
 				r.Manual = block
 				return r
 			}
-			if strings.Contains(string(existing), "[mcp_servers.agent-mesh]") {
+			if hasTOMLSection(string(existing), "[mcp_servers.agent-mesh]") {
 				r.Done = true
 				r.Detail = "already registered in " + p
 				return r
 			}
-			if len(existing) > 0 {
-				os.WriteFile(p+".mesh-backup", existing, 0o600)
-			}
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				r.Detail = err.Error()
-				r.Manual = block
-				return r
-			}
-			f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-			if err != nil {
-				r.Detail = err.Error()
-				r.Manual = block
-				return r
-			}
-			defer f.Close()
-			if _, err := f.WriteString(block); err != nil {
+			backupOnce(p, existing)
+			updated := append(append([]byte(nil), existing...), []byte(block)...)
+			if err := config.WriteAtomic(p, updated, mode); err != nil {
 				r.Detail = err.Error()
 				r.Manual = block
 				return r
@@ -99,29 +119,53 @@ func codexTarget() Target {
 	}
 }
 
-// opencodeTarget installs the skill, which is opencode's native surface, and
-// prints the tool-server snippet rather than editing a JSONC file.
-//
-// opencode.jsonc may contain comments, and rewriting it as plain JSON would
-// silently delete them. A comment someone wrote to remind themselves why a
-// setting exists is worth more than saving them a paste.
+func opencodeEntry(exe, node string) map[string]any {
+	return map[string]any{
+		"type":    "local",
+		"command": []any{exe, "mcp", "--name", node},
+	}
+}
+
+// opencodeTarget wires opencode: plain opencode.json is updated safely when
+// present; opencode.jsonc is never rewritten because it may contain comments.
 func opencodeTarget() Target {
-	dir := func() string { return filepath.Join(home(), ".config", "opencode") }
+	dir := func() string { return xdgConfigDir("opencode") }
 	return Target{
 		Name: "opencode", Label: "opencode",
 		Present: func() bool { return exists(dir()) || hasBin("opencode") },
 		Connect: func(exe, node string) Result {
-			r := Result{Name: "opencode", Label: "opencode", Present: true, Done: true,
-				Detail: "the join-mesh skill is installed, which is opencode's native surface"}
-			cfg := filepath.Join(dir(), "opencode.jsonc")
-			if exists(cfg) {
+			r := Result{Name: "opencode", Label: "opencode", Present: true}
+			jsonc := filepath.Join(dir(), "opencode.jsonc")
+			plain := filepath.Join(dir(), "opencode.json")
+			if exists(jsonc) {
+				r.Done = true
+				r.Detail = "opencode.jsonc left untouched to preserve comments (MCP snippet printed below)"
 				r.Manual = fmt.Sprintf(`  "mcp": {
     "agent-mesh": { "type": "local", "command": [%q, "mcp", "--name", %q] }
   }
 
   (add to %s by hand -- it may contain comments, and rewriting it as plain
-   JSON would delete them)`, exe, node, cfg)
+   JSON would delete them)`, exe, node, jsonc)
+				return r
 			}
+			if exists(plain) {
+				changed, where, err := mergeJSONServer(plain, "mcp", exe, node, opencodeEntry)
+				if err != nil {
+					r.Detail = err.Error()
+					r.Manual = snippetFor("mcp", exe, node, opencodeEntry)
+					return r
+				}
+				r.Done = true
+				if changed {
+					r.Detail = "registered in " + where
+				} else {
+					r.Detail = "already registered in " + where
+				}
+				return r
+			}
+			r.Done = true
+			r.Detail = "uses the join-mesh skill (or add the MCP block below to opencode.jsonc)"
+			r.Manual = snippetFor("mcp", exe, node, opencodeEntry)
 			return r
 		},
 	}
@@ -129,17 +173,11 @@ func opencodeTarget() Target {
 
 // openclawTarget covers resident agents that are always running and have a
 // local API, of which OpenClaw is the one most people have.
-//
-// These are not tool-server clients -- they are peers. So this does not write a
-// tool-server entry; it explains how to run a node whose delivery mode is a
-// webhook into the agent's live session, which is the only mode that reaches an
-// agent that is already running with its context rather than starting a new one.
-// The endpoint and token are the person's own, so this cannot guess them.
 func openclawTarget() Target {
 	dirs := func() []string {
 		return []string{
 			filepath.Join(home(), ".openclaw"),
-			filepath.Join(home(), ".config", "openclaw"),
+			xdgConfigDir("openclaw"),
 		}
 	}
 	return Target{
@@ -158,11 +196,13 @@ func openclawTarget() Target {
 				Detail: "a resident agent is a peer, not a tool-server client",
 				Manual: fmt.Sprintf(`run it as its own node, delivering into its live session:
 
-    mesh join --name molty --agent openclaw       --webhook "http://127.0.0.1:8080/api/sessions/main/messages"       --webhook-header "Authorization: Bearer $YOUR_TOKEN"
+    mesh join --name %s --agent openclaw \
+      --webhook "http://127.0.0.1:8080/api/sessions/main/messages" \
+      --webhook-header "Authorization: Bearer $YOUR_TOKEN"
 
   (the port and token are from the agent's own gateway config. If it only
    acknowledges a message rather than answering it, that is fine -- the answer
-   comes back later with 'mesh reply'.)`),
+   comes back later with 'mesh reply'.)`, node),
 			}
 		},
 	}

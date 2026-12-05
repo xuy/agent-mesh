@@ -2,6 +2,11 @@
 
 package adapter
 
+import (
+	"os/exec"
+	"time"
+)
+
 // shellArgv returns the argv that runs cmd through the platform's shell.
 // An adapter command reads the question from $env:MESH_BODY or stdin.
 //
@@ -13,6 +18,10 @@ func shellArgv(shell, cmd string) []string {
 		shell = "powershell"
 	}
 	return []string{shell, "-NoProfile", "-NonInteractive", "-Command", cmd}
+}
+
+func configureCmd(cmd *exec.Cmd) {
+	cmd.WaitDelay = 2 * time.Second
 }
 
 // ShellHint describes how an adapter command refers to the question on this

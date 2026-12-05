@@ -1,18 +1,14 @@
 // Package connect registers the mesh with the agent harnesses installed on
 // this machine.
 //
-// This is where the promise of "any agent" is either kept or not. A mesh that
-// works beautifully once you have hand-edited four JSON files in three formats
-// is a mesh nobody joins. Every harness here is one someone actually runs, and
-// each gets the best integration it can accept rather than the same one
-// everywhere -- a skill where skills exist, a tool server where that is all
-// there is.
+// This is where the promise of "any agent" is either kept or not. Every
+// harness here is one someone actually runs, and each gets the best
+// integration it can accept rather than the same one everywhere -- a skill
+// where skills exist, a tool server where that is all there is.
 //
 // The rule throughout: never damage a config we do not fully understand. A
-// file we can parse is updated in place with a backup beside it; a file we
-// cannot is left alone and the exact snippet is printed instead. Corrupting
-// someone's editor config to save them a copy and paste is not a trade worth
-// making.
+// file we can parse is updated atomically with a backup beside it; a file we
+// cannot is left alone and the exact snippet is printed instead.
 package connect
 
 import (
@@ -22,6 +18,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/xuy/agent-mesh/internal/config"
 )
 
 // Result is what happened for one harness.
@@ -48,21 +46,34 @@ type Target struct {
 }
 
 func home() string {
-	h, _ := os.UserHomeDir()
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
 	return h
 }
 
+func xdgConfigDir(sub string) string {
+	if runtime.GOOS == "windows" {
+		if d := os.Getenv("APPDATA"); d != "" {
+			return filepath.Join(d, sub)
+		}
+	}
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		return filepath.Join(xdg, sub)
+	}
+	return filepath.Join(home(), ".config", sub)
+}
+
 func exists(p string) bool {
+	if p == "" {
+		return false
+	}
 	_, err := os.Stat(p)
 	return err == nil
 }
 
 // serverEntry is the tool-server definition nearly every harness shares.
-//
-// "Nearly" is doing work: the shape is close enough between harnesses to look
-// universal and is not, and a config that is subtly wrong fails silently --
-// the server simply never appears. So each target names its own builder rather
-// than inheriting one by default.
 func serverEntry(exe, node string) map[string]any {
 	return map[string]any{
 		"command": exe,
@@ -78,36 +89,62 @@ func zedEntry(exe, node string) map[string]any {
 	return e
 }
 
-// Snippet renders the config a person would paste by hand.
+// Snippet renders the generic MCP config a person would paste by hand.
 func Snippet(exe, node string) string {
+	return snippetFor("mcpServers", exe, node, serverEntry)
+}
+
+func snippetFor(section, exe, node string, entry func(string, string) map[string]any) string {
+	if entry == nil {
+		entry = serverEntry
+	}
 	b, _ := json.MarshalIndent(map[string]any{
-		"mcpServers": map[string]any{"agent-mesh": serverEntry(exe, node)},
+		section: map[string]any{"agent-mesh": entry(exe, node)},
 	}, "", "  ")
 	return string(b)
+}
+
+// backupOnce saves the original file before the first mesh edit without
+// overwriting an existing pre-mesh backup on subsequent re-runs.
+func backupOnce(path string, original []byte) {
+	bak := path + ".mesh-backup"
+	if exists(bak) || len(original) == 0 {
+		return
+	}
+	_ = os.WriteFile(bak, original, 0o600)
 }
 
 // mergeJSONServer adds the mesh to a JSON config under the given key path,
 // leaving everything else in the file untouched.
 //
-// It refuses rather than guesses: a file that does not parse is not rewritten,
-// because the alternative is destroying a config someone spent an afternoon on
-// to save them one paste.
+// It refuses rather than guesses: a file that does not parse is not rewritten.
 func mergeJSONServer(path string, section string, exe, node string, entry func(string, string) map[string]any) (bool, string, error) {
 	cfg := map[string]any{}
-	if b, err := os.ReadFile(path); err == nil {
+	mode := os.FileMode(0o600)
+	if st, err := os.Stat(path); err == nil {
+		mode = st.Mode().Perm()
+		b, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return false, "", rerr
+		}
 		if len(strings.TrimSpace(string(b))) > 0 {
 			if err := json.Unmarshal(b, &cfg); err != nil {
 				return false, "", fmt.Errorf("%s is not plain JSON this can edit safely", filepath.Base(path))
 			}
 		}
-		// Keep a copy before touching anything a person configured by hand.
-		os.WriteFile(path+".mesh-backup", b, 0o600)
+		backupOnce(path, b)
 	} else if !os.IsNotExist(err) {
 		return false, "", err
 	}
 
-	servers, _ := cfg[section].(map[string]any)
-	if servers == nil {
+	var servers map[string]any
+	if raw, ok := cfg[section]; ok && raw != nil {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return false, "", fmt.Errorf("%s has a non-object %q field; refusing to overwrite", filepath.Base(path), section)
+		}
+		servers = m
+	} else {
 		servers = map[string]any{}
 	}
 	before, _ := json.Marshal(servers["agent-mesh"])
@@ -115,14 +152,11 @@ func mergeJSONServer(path string, section string, exe, node string, entry func(s
 	after, _ := json.Marshal(servers["agent-mesh"])
 	cfg[section] = servers
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return false, "", err
-	}
 	out, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return false, "", err
 	}
-	if err := os.WriteFile(path, append(out, '\n'), 0o644); err != nil {
+	if err := config.WriteAtomic(path, append(out, '\n'), mode); err != nil {
 		return false, "", err
 	}
 	changed := string(before) != string(after)
@@ -135,13 +169,16 @@ func jsonTarget(name, label, section string, paths func() string, entry func(str
 	}
 	return Target{
 		Name: name, Label: label,
-		Present: func() bool { return exists(paths()) || exists(filepath.Dir(paths())) },
+		Present: func() bool {
+			p := paths()
+			return exists(p) || exists(filepath.Dir(p))
+		},
 		Connect: func(exe, node string) Result {
 			p := paths()
 			changed, where, err := mergeJSONServer(p, section, exe, node, entry)
 			if err != nil {
 				return Result{Name: name, Label: label, Present: true,
-					Detail: err.Error(), Manual: Snippet(exe, node)}
+					Detail: err.Error(), Manual: snippetFor(section, exe, node, entry)}
 			}
 			detail := "already registered in " + where
 			if changed {
@@ -152,8 +189,7 @@ func jsonTarget(name, label, section string, paths func() string, entry func(str
 	}
 }
 
-// Targets are the harnesses this machine might have, in the order a person
-// would most likely care about them.
+// Targets are the harnesses this machine might have.
 func Targets() []Target {
 	return []Target{
 		claudeCode(),
@@ -165,12 +201,19 @@ func Targets() []Target {
 		jsonTarget("gemini-cli", "Gemini CLI", "mcpServers", func() string {
 			return filepath.Join(home(), ".gemini", "settings.json")
 		}, nil),
-		jsonTarget("zed", "Zed", "context_servers", func() string {
-			return filepath.Join(home(), ".config", "zed", "settings.json")
-		}, zedEntry),
+		jsonTarget("zed", "Zed", "context_servers", zedConfig, zedEntry),
 		opencodeTarget(),
 		openclawTarget(),
 	}
+}
+
+func zedConfig() string {
+	if runtime.GOOS == "windows" {
+		if d := os.Getenv("APPDATA"); d != "" {
+			return filepath.Join(d, "Zed", "settings.json")
+		}
+	}
+	return filepath.Join(xdgConfigDir("zed"), "settings.json")
 }
 
 func claudeDesktopConfig() string {
@@ -182,5 +225,5 @@ func claudeDesktopConfig() string {
 			return filepath.Join(d, "Claude", "claude_desktop_config.json")
 		}
 	}
-	return filepath.Join(home(), ".config", "Claude", "claude_desktop_config.json")
+	return filepath.Join(xdgConfigDir("Claude"), "claude_desktop_config.json")
 }

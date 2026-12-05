@@ -186,3 +186,25 @@ func TestOtherHarnessesDoNotGetZedsField(t *testing.T) {
 		t.Error("a Zed-specific field leaked into the shared entry")
 	}
 }
+
+func TestZedManualSnippetUsesContextServersAndSource(t *testing.T) {
+	h := sandbox(t)
+	p := filepath.Join(h, ".config", "zed", "settings.json")
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	os.WriteFile(p, []byte("{\n  // comment\n}\n"), 0o600)
+
+	var zed Target
+	for _, tgt := range Targets() {
+		if tgt.Name == "zed" {
+			zed = tgt
+			break
+		}
+	}
+	res := zed.Connect("/bin/mesh", "master")
+	if res.Done {
+		t.Fatal("expected JSONC file to be left untouched")
+	}
+	if !strings.Contains(res.Manual, `"context_servers"`) || !strings.Contains(res.Manual, `"source": "custom"`) {
+		t.Fatalf("Zed manual snippet is wrong:\n%s", res.Manual)
+	}
+}

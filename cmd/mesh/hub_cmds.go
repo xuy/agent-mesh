@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -14,7 +15,6 @@ import (
 	"github.com/xuy/agent-mesh/internal/node"
 	"github.com/xuy/agent-mesh/internal/pair"
 	"github.com/xuy/agent-mesh/internal/service"
-	"strings"
 )
 
 func cmdHub(args []string) error {
@@ -63,7 +63,10 @@ func cmdHub(args []string) error {
 	if !*fg {
 		// Detach, then wait for the running hub to publish its state.
 		before, _ := hub.Running()
-		if _, err := detach(filepath.Join(config.HubDir(), "hub.log"), append([]string{"hub", "--foreground"}, args...)...); err != nil {
+		hubArgs := append([]string{"hub"}, args...)
+		hubArgs = append(hubArgs, "--foreground")
+		pid, err := detach(filepath.Join(config.HubDir(), "hub.log"), hubArgs...)
+		if err != nil {
 			return fmt.Errorf("starting the hub: %w", err)
 		}
 		fmt.Printf("starting the hub for mesh %q (measuring relay latency, ~10-30s)", m.Name)
@@ -72,6 +75,10 @@ func cmdHub(args []string) error {
 			if st, ok := hub.Running(); ok && st.Started.After(before.Started) {
 				fmt.Println(" ok")
 				return hubUpMessage()
+			}
+			if !processAlive(pid) {
+				fmt.Println()
+				return fmt.Errorf("the hub exited during startup -- see %s", filepath.Join(config.HubDir(), "hub.log"))
 			}
 			fmt.Print(".")
 			time.Sleep(time.Second)
@@ -155,6 +162,9 @@ func cmdInvite(args []string) error {
 		return fmt.Errorf("mesh %q has no address yet -- run `mesh join` or `mesh up` at least once", m.Name)
 	}
 	if *lan {
+		if *minutes <= 0 {
+			return fmt.Errorf("--minutes must be positive (got %d)", *minutes)
+		}
 		return offerOnLAN(m, time.Duration(*minutes)*time.Minute)
 	}
 	if *asJSON {
@@ -214,7 +224,7 @@ func cmdDoctor(args []string) error {
 	m, err := config.LoadMesh()
 	if err != nil {
 		bad("this machine belongs to no mesh.")
-		bad("  start one:  mesh hub --mesh <name>")
+		bad("  start one:  mesh join --name <name>")
 		bad("  or join:    mesh join --invite <string>")
 		return nil
 	}
@@ -260,11 +270,11 @@ func cmdDoctor(args []string) error {
 	}
 
 	if !s.HubUp {
-		bad("not registered with the hub, so no one can find you.")
-		bad("  is the hub running on its machine?  mesh hub")
+		bad("not registered with the coordinator, so no one can find you.")
+		bad("  is the coordinator running on its machine?  mesh status")
 		bad("  this node's log: %s", config.LogPath(nm))
 	} else {
-		ok("registered with the hub")
+		ok("registered with the coordinator")
 	}
 
 	if s.Peers == 0 {
@@ -273,14 +283,21 @@ func cmdDoctor(args []string) error {
 		ok("%d peer(s) known, %d online", s.Peers, s.Online)
 	}
 
-	if st, err := service.New().Status(nm); err == nil && strings.HasPrefix(st, "not installed") {
-		bad("this node will not come back after a reboot or a crash.")
-		bad("  fix it once with: mesh service install")
-	} else if err == nil {
-		ok("registered with %s, so it restarts on its own", service.New().Describe())
+	if st, err := service.New().Status(nm); err == nil {
+		low := strings.ToLower(st)
+		switch {
+		case strings.HasPrefix(low, "not installed"):
+			bad("this node will not come back after a reboot or a crash.")
+			bad("  fix it once with: mesh service install")
+		case strings.Contains(low, "inactive") || strings.Contains(low, "failed") || strings.Contains(low, "does not have it loaded"):
+			bad("service is %s (%s).", st, service.New().Describe())
+			bad("  reinstall with: mesh service install")
+		default:
+			ok("registered with %s (%s), so it restarts on its own", service.New().Describe(), st)
+		}
 	}
 
-	if s.Adapter == "mailbox" {
+	if s.Adapter == "mailbox" || s.Adapter == "webhook" || s.Adapter == "notify" {
 		w, err := c.Do(node.CtlReq{Op: "waiting"}, nil)
 		if err == nil && len(w.Waiting) > 0 {
 			bad("%d question(s) are waiting on you.  run: mesh waiting", len(w.Waiting))

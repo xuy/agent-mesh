@@ -82,26 +82,48 @@ func describeTrust(p *policy.Peer) string {
 	return s
 }
 
-// cmdTrustAction applies one decision to one peer.
+// cmdTrustAction applies one decision to one peer (or --all for allow).
 func cmdTrustAction(op string) func([]string) error {
 	return func(args []string) error {
 		fs := flag.NewFlagSet(op, flag.ExitOnError)
 		name := fs.String("name", "", "act as this node")
+		asJSON := fs.Bool("json", false, "machine-readable output")
+		var all *bool
+		if op == "allow" {
+			all = fs.Bool("all", false, "allow every peer this node has already met")
+		}
 		fs.Parse(hoistFlags(fs, args))
 		rest := fs.Args()
-		if len(rest) < 1 {
-			return fmt.Errorf("usage: mesh %s <peer>", op)
+
+		target := ""
+		if all != nil && *all {
+			if len(rest) > 0 {
+				return fmt.Errorf("usage: mesh allow --all   (do not combine --all with a peer name)")
+			}
+			target = "--all"
+		} else {
+			if len(rest) < 1 {
+				if op == "allow" {
+					return fmt.Errorf("usage: mesh allow <peer>   (or: mesh allow --all)")
+				}
+				return fmt.Errorf("usage: mesh %s <peer>", op)
+			}
+			target = rest[0]
 		}
+
 		c, _, err := ctlFor(*name)
 		if err != nil {
 			return err
 		}
-		r, err := c.Do(node.CtlReq{Op: op, To: rest[0]}, nil)
+		r, err := c.Do(node.CtlReq{Op: op, To: target}, nil)
 		if err != nil {
 			return err
 		}
+		if *asJSON {
+			return printJSON(r.Trust)
+		}
 		for _, p := range r.Trust {
-			if p.Name == rest[0] {
+			if p.Name == target {
 				fmt.Printf("%-14s %s\n", p.Name, describeTrust(p))
 				return nil
 			}

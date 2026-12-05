@@ -76,7 +76,11 @@ func cmdAsk(args []string) error {
 		if err != nil {
 			return err
 		}
-		return fanOut(c, peers, question, *thread, *timeout, *asJSON)
+		return fanOut(c, peers, question, *thread, *timeout, files, *asJSON)
+	}
+	secs, err := timeoutSeconds(*timeout)
+	if err != nil {
+		return err
 	}
 	// Progress is off by default: a peer that streams its answer line by line
 	// would otherwise print it twice, once as progress and once as the answer.
@@ -86,7 +90,7 @@ func cmdAsk(args []string) error {
 	}
 	r, err := c.Do(node.CtlReq{
 		Op: "ask", To: peer, Body: question, Thread: *thread,
-		TimeoutSec: int(timeout.Seconds()), Files: files,
+		TimeoutSec: secs, Files: files,
 	}, onChunk)
 	if err != nil {
 		return err
@@ -123,15 +127,19 @@ func cmdSend(args []string) error {
 			return err
 		}
 	}
+	secs, err := timeoutSeconds(*timeout)
+	if err != nil {
+		return err
+	}
 	var failed int
 	for _, to := range targets {
 		r, err := c.Do(node.CtlReq{
 			Op: "tell", To: to, Body: body, Thread: *thread,
-			TimeoutSec: int(timeout.Seconds()), Files: files,
+			TimeoutSec: secs, Files: files,
 		}, nil)
 		if err != nil {
 			failed++
-			fmt.Printf("%s: %v\n", to, err)
+			fmt.Fprintf(os.Stderr, "%s: %v\n", to, err)
 			continue
 		}
 		fmt.Println(r.Body)
@@ -181,8 +189,12 @@ func cmdInbox(args []string) error {
 
 func oneLine(s string) string {
 	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " / ")
-	if len(s) > 100 {
-		s = s[:100] + "..."
+	n := 0
+	for i := range s {
+		if n == 100 {
+			return s[:i] + "..."
+		}
+		n++
 	}
 	return s
 }
@@ -248,7 +260,11 @@ func cmdPing(args []string) error {
 	if err != nil {
 		return err
 	}
-	r, err := c.Do(node.CtlReq{Op: "ping", To: rest[0], TimeoutSec: int(timeout.Seconds())}, nil)
+	secs, err := timeoutSeconds(*timeout)
+	if err != nil {
+		return err
+	}
+	r, err := c.Do(node.CtlReq{Op: "ping", To: rest[0], TimeoutSec: secs}, nil)
 	if err != nil {
 		return err
 	}
@@ -313,6 +329,9 @@ func cmdOutbox(args []string) error {
 			return err
 		}
 		n, _ := strconv.Atoi(r.Body)
+		if *asJSON {
+			return printJSON(map[string]any{"peer": *drop, "id": *only, "dropped": n})
+		}
 		switch {
 		case n == 0 && *only != "":
 			fmt.Printf("nothing queued for %s with id %s\n", *drop, *only)
@@ -343,6 +362,9 @@ func cmdOutbox(args []string) error {
 	sort.Strings(peers)
 	for _, p := range peers {
 		q := r.Outbox[p]
+		if len(q) == 0 {
+			continue
+		}
 		fmt.Printf("%s -- %d waiting (%s since %s)\n", p, len(q), q[0].Reason, q[0].Queued.Local().Format("15:04:05"))
 		for _, e := range q {
 			fmt.Printf("  %s  %s  %s\n", e.Queued.Local().Format("15:04:05"), e.Env.ID, oneLine(e.Env.Body))

@@ -23,13 +23,17 @@ import (
 // resolveName picks which local node a command acts as: an explicit flag, then
 // $MESH_NAME, then the last node joined on this machine.
 func resolveName(flagName string) (string, error) {
-	if flagName != "" {
-		return flagName, nil
+	nm := flagName
+	if nm == "" {
+		nm = config.Current()
 	}
-	if n := config.Current(); n != "" {
-		return n, nil
+	if nm == "" {
+		return "", fmt.Errorf("no node on this machine yet -- run `mesh join` to create one")
 	}
-	return "", fmt.Errorf("no node on this machine yet -- run `mesh join` to create one")
+	if err := config.ValidateNodeName(nm); err != nil {
+		return "", err
+	}
+	return nm, nil
 }
 
 // detectAgent guesses what software is running this command, so a joining agent
@@ -40,6 +44,12 @@ func detectAgent() string {
 		return "claude-code"
 	case os.Getenv("OPENCODE") != "" || os.Getenv("OPENCODE_BIN_PATH") != "" || os.Getenv("OPENCODE_APP_INFO") != "":
 		return "opencode"
+	case os.Getenv("CODEX_SANDBOX") != "" || os.Getenv("CODEX_THREAD_ID") != "" || os.Getenv("CODEX_CI") != "":
+		return "codex"
+	case os.Getenv("GEMINI_CLI") != "":
+		return "gemini-cli"
+	case os.Getenv("CURSOR_AGENT") != "" || os.Getenv("CURSOR_TRACE_ID") != "":
+		return "cursor"
 	default:
 		return "agent"
 	}
@@ -114,8 +124,10 @@ func cmdJoin(args []string) error {
 		if nm == "" {
 			nm = defaultMeshName()
 		}
-		m = config.Mesh{Name: nm, Join: config.NewJoinKey(), Note: *note}
+		m = config.Mesh{Name: nm, Join: config.NewJoinKey()}
 		founding = true
+	} else if *meshName != "" && *meshName != m.Name {
+		return fmt.Errorf("this machine already belongs to mesh %q; delete %s to start a different one", m.Name, config.MeshPath())
 	}
 
 	ag := *agent
@@ -126,9 +138,13 @@ func cmdJoin(args []string) error {
 	if nm == "" {
 		nm = defaultName(ag)
 	}
+	if err := config.ValidateNodeName(nm); err != nil {
+		return err
+	}
 
-	cfg, err := config.LoadNode(nm)
-	if err != nil {
+	prevCfg, hadPrev := config.LoadNode(nm)
+	cfg := prevCfg
+	if hadPrev != nil {
 		cfg = config.Node{Name: nm}
 	}
 	cfg.Name, cfg.Mesh = nm, m.Name
@@ -166,8 +182,25 @@ func cmdJoin(args []string) error {
 		return err
 	}
 
+	settingsChanged := hadPrev == nil && (prevCfg.Adapter != cfg.Adapter ||
+		prevCfg.Exec != cfg.Exec ||
+		prevCfg.WebhookURL != cfg.WebhookURL ||
+		prevCfg.WebhookHeader != cfg.WebhookHeader ||
+		prevCfg.WebhookAsync != cfg.WebhookAsync ||
+		prevCfg.Note != cfg.Note)
+
 	if _, err := node.Dial(nm); err == nil {
-		fmt.Printf("%s is already on mesh %q\n", nm, m.Name)
+		if settingsChanged {
+			fmt.Printf("restarting %s to apply the new settings...\n", nm)
+			if err := stopDaemonAndWait(nm); err != nil {
+				return err
+			}
+			if err := spawnDaemon(nm, *wait); err != nil {
+				return err
+			}
+		} else {
+			fmt.Printf("%s is already on mesh %q\n", nm, m.Name)
+		}
 	} else {
 		if err := spawnDaemon(nm, *wait); err != nil {
 			return err
@@ -347,6 +380,10 @@ func spawnDaemon(name string, wait time.Duration) error {
 			fmt.Println(" ok")
 			return nil
 		}
+		if !processAlive(pid) {
+			fmt.Println()
+			return fmt.Errorf("the daemon exited during startup -- see %s", config.LogPath(name))
+		}
 		fmt.Print(".")
 		time.Sleep(time.Second)
 	}
@@ -383,7 +420,7 @@ func cmdUp(args []string) error {
 
 	m, err := config.LoadMesh()
 	if err != nil {
-		return fmt.Errorf("no mesh configured -- run `mesh hub` or `mesh join --invite <string>`")
+		return fmt.Errorf("no mesh configured -- run `mesh join` to start one, or `mesh join --invite <string>`")
 	}
 	cfg, err := config.LoadNode(nm)
 	if err != nil {
@@ -395,11 +432,6 @@ func cmdUp(args []string) error {
 	}
 
 	// Write the log ourselves rather than relying on stderr being redirected.
-	//
-	// A service manager may discard the daemon's stdout and stderr entirely --
-	// Windows Task Scheduler does -- so the log file a person is told to read
-	// when something is wrong was empty exactly when the node was running
-	// unattended, which is the only time it matters.
 	logf := daemonLogger(nm)
 
 	n := node.New(cfg, m, id, logf)
@@ -414,31 +446,63 @@ func cmdUp(args []string) error {
 	}
 	defer func() { ln.Close(); node.RemoveControl(nm) }()
 
+	// Record our own PID here too (not only in spawnDaemon) so service-managed
+	// daemons have an accurate daemon.pid for `mesh down` to wait on.
+	pidPath := config.PIDPath(nm)
+	_ = config.WriteAtomic(pidPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+	defer os.Remove(pidPath)
+
 	logf("%s is up on mesh %q", nm, m.Name)
 	go n.ServeCtl(ln)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
-	logf("%s shutting down", nm)
-	return nil
+	defer signal.Stop(sig)
+	select {
+	case <-sig:
+		logf("%s shutting down", nm)
+		return nil
+	case code := <-n.Exit():
+		logf("%s shutting down (code %d)", nm, code)
+		// Run defers cleanly (closing control socket, removing .sock & .pid)
+		// before returning; non-zero code exits with status 1 via main().
+		if code != 0 {
+			return fmt.Errorf("%s exited for restart (code %d)", nm, code)
+		}
+		return nil
+	}
 }
 
-// daemonLogger writes to the node's log file and to stderr, and keeps the file
-// from growing without bound.
+// daemonLogger writes to the node's log file (and to stderr when stderr is not
+// already redirected to the same log file), rotating when the file grows past
+// maxBytes.
 func daemonLogger(name string) func(string, ...any) {
 	path := config.LogPath(name)
-	os.MkdirAll(filepath.Dir(path), 0o700)
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
 	rotateLog(path)
 
+	stderrIsLog := false
+	if se, err := os.Stderr.Stat(); err == nil {
+		if lf, err := os.Stat(path); err == nil && os.SameFile(se, lf) {
+			stderrIsLog = true
+		}
+	}
+
 	var mu sync.Mutex
+	var writes int
 	return func(f string, a ...any) {
 		line := time.Now().Format("15:04:05 ") + fmt.Sprintf(f, a...) + "\n"
 		mu.Lock()
 		defer mu.Unlock()
-		fmt.Fprint(os.Stderr, line)
+		if !stderrIsLog {
+			fmt.Fprint(os.Stderr, line)
+		}
+		writes++
+		if writes%200 == 0 {
+			rotateLog(path)
+		}
 		if fh, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
-			fh.WriteString(line)
+			_, _ = fh.WriteString(line)
 			fh.Close()
 		}
 	}
@@ -462,26 +526,28 @@ func cmdDown(args []string) error {
 	if err != nil {
 		return err
 	}
-	c, err := node.Dial(nm)
-	if err != nil {
-		return fmt.Errorf("%s is not running", nm)
-	}
-	r, err := c.Do(node.CtlReq{Op: "stop"}, nil)
+	body, err := stopDaemonWithReply(nm)
 	if err != nil {
 		return err
 	}
+	fmt.Println(body)
+	return nil
+}
 
-	// Wait for it to actually be gone. The daemon acknowledges the stop and
-	// then exits, so returning on the acknowledgement makes `mesh down && mesh
-	// up` a race the second command loses: it finds the socket still live,
-	// reports "already running", and starts nothing. This is advice given in
-	// several error messages, so it had better work.
-	//
-	// The socket closing is not enough. On Windows the process outlives it by
-	// a moment and keeps daemon.log open, so anything that deletes the node
-	// directory next -- the smoke test's cleanup does -- fails with "Device or
-	// resource busy" and leaves the directory behind. Found by the Windows
-	// node; invisible on Unix, where an open handle does not block unlink.
+func stopDaemonAndWait(nm string) error {
+	_, err := stopDaemonWithReply(nm)
+	return err
+}
+
+func stopDaemonWithReply(nm string) (string, error) {
+	c, err := node.Dial(nm)
+	if err != nil {
+		return "", fmt.Errorf("%s is not running", nm)
+	}
+	r, err := c.Do(node.CtlReq{Op: "stop"}, nil)
+	if err != nil {
+		return "", err
+	}
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := node.Dial(nm); err == nil {
@@ -489,12 +555,11 @@ func cmdDown(args []string) error {
 			continue
 		}
 		if daemonGone(nm) {
-			fmt.Println(r.Body)
-			return nil
+			return r.Body, nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return fmt.Errorf("%s acknowledged the stop but had not exited after 15s", nm)
+	return "", fmt.Errorf("%s acknowledged the stop but had not exited after 15s", nm)
 }
 
 // daemonGone reports whether the pid in the node's daemon.pid is no longer

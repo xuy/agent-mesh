@@ -49,25 +49,30 @@ func cmdGroup(args []string) error {
 		if len(rest) < 3 {
 			return fmt.Errorf("usage: mesh group add <group> <peer> [peer...]")
 		}
-		g.Add(rest[1], rest[2:]...)
+		if err := config.ValidateGroupName(rest[1]); err != nil {
+			return err
+		}
+		gn := config.GroupName(rest[1])
+		g.Add(gn, rest[2:]...)
 		if err := g.Save(nm); err != nil {
 			return err
 		}
-		fmt.Printf("@%s: %s\n", rest[1], strings.Join(g[rest[1]], ", "))
+		fmt.Printf("@%s: %s\n", gn, strings.Join(g[gn], ", "))
 		return nil
 
 	case "rm", "remove":
 		if len(rest) < 2 {
 			return fmt.Errorf("usage: mesh group rm <group> [peer...]   (no peers removes the group)")
 		}
-		g.Remove(rest[1], rest[2:]...)
+		gn := config.GroupName(rest[1])
+		g.Remove(gn, rest[2:]...)
 		if err := g.Save(nm); err != nil {
 			return err
 		}
-		if members, ok := g[rest[1]]; ok {
-			fmt.Printf("@%s: %s\n", rest[1], strings.Join(members, ", "))
+		if members, ok := g[gn]; ok {
+			fmt.Printf("@%s: %s\n", gn, strings.Join(members, ", "))
 		} else {
-			fmt.Printf("@%s is gone\n", rest[1])
+			fmt.Printf("@%s is gone\n", gn)
 		}
 		return nil
 
@@ -99,10 +104,14 @@ func expandGroup(nodeName, addr string, c *node.Ctl) ([]string, error) {
 // the same capability rather than group addressing being a CLI trick that an
 // agent reaching the mesh through MCP cannot use.
 func askAnywhere(c *node.Ctl, nodeName, addr, question, thread string, timeout time.Duration) (string, error) {
+	secs, err := timeoutSeconds(timeout)
+	if err != nil {
+		return "", err
+	}
 	if !config.IsGroup(addr) {
 		r, err := c.Do(node.CtlReq{
 			Op: "ask", To: addr, Body: question, Thread: thread,
-			TimeoutSec: int(timeout.Seconds()),
+			TimeoutSec: secs,
 		}, nil)
 		if err != nil {
 			return "", err
@@ -113,7 +122,7 @@ func askAnywhere(c *node.Ctl, nodeName, addr, question, thread string, timeout t
 	if err != nil {
 		return "", err
 	}
-	results := gather(c, peers, question, thread, timeout)
+	results := gather(c, peers, question, thread, secs, nil)
 	var b strings.Builder
 	failed := 0
 	for _, r := range results {
@@ -139,20 +148,17 @@ type result struct {
 
 // gather asks every member at once. Concurrently, because these are model
 // calls: asking five agents in sequence takes five times as long for no reason.
-func gather(c *node.Ctl, peers []string, question, thread string, timeout time.Duration) []result {
+func gather(c *node.Ctl, peers []string, question, thread string, timeoutSec int, files []string) []result {
 	results := make([]result, len(peers))
 	var wg sync.WaitGroup
-	var mu sync.Mutex
 	for i, p := range peers {
 		wg.Add(1)
 		go func(i int, p string) {
 			defer wg.Done()
 			r, err := c.Do(node.CtlReq{
 				Op: "ask", To: p, Body: question, Thread: thread,
-				TimeoutSec: int(timeout.Seconds()),
+				TimeoutSec: timeoutSec, Files: files,
 			}, nil)
-			mu.Lock()
-			defer mu.Unlock()
 			if err != nil {
 				results[i] = result{Peer: p, Error: err.Error()}
 				return
@@ -164,14 +170,13 @@ func gather(c *node.Ctl, peers []string, question, thread string, timeout time.D
 	return results
 }
 
-// fanOut asks every member of a group at once and prints each answer as it
-// arrives, labelled.
-//
-// Concurrently, because these are model calls: asking five agents in sequence
-// takes five times as long for no reason. Labelled, because an unattributed
-// wall of answers is worse than useless when they disagree.
-func fanOut(c *node.Ctl, peers []string, question, thread string, timeout time.Duration, asJSON bool) error {
-	results := gather(c, peers, question, thread, timeout)
+// fanOut asks every member of a group at once and prints each answer, labelled.
+func fanOut(c *node.Ctl, peers []string, question, thread string, timeout time.Duration, files []string, asJSON bool) error {
+	secs, err := timeoutSeconds(timeout)
+	if err != nil {
+		return err
+	}
+	results := gather(c, peers, question, thread, secs, files)
 	if asJSON {
 		return printJSON(results)
 	}
@@ -184,8 +189,6 @@ func fanOut(c *node.Ctl, peers []string, question, thread string, timeout time.D
 		}
 		fmt.Printf("--- %s\n%s\n\n", r.Peer, r.Answer)
 	}
-	// One peer being down should not look like success, and should not look
-	// like total failure either.
 	if failed > 0 && failed == len(results) {
 		return fmt.Errorf("none of the %d peer(s) answered", len(results))
 	}

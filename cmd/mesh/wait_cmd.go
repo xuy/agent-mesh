@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -10,13 +11,6 @@ import (
 )
 
 // cmdWait blocks until a peer says something, then prints it and exits.
-//
-// It exists because an agent sitting at its prompt has no way to learn that a
-// message arrived. Polling is what this project exists to stop people doing,
-// and a command that blocks and then exits is something every agent harness
-// already knows how to handle: run it in the background, and be told when it
-// finishes. That turns "check your mesh inbox" from a habit an agent has to
-// remember into an event it gets handed.
 func cmdWait(args []string) error {
 	fs := flag.NewFlagSet("wait", flag.ExitOnError)
 	name := fs.String("name", "", "act as this node")
@@ -25,18 +19,26 @@ func cmdWait(args []string) error {
 	asJSON := fs.Bool("json", false, "machine-readable output")
 	fs.Parse(hoistFlags(fs, args))
 
+	secs, err := timeoutSeconds(*timeout)
+	if err != nil {
+		return err
+	}
 	c, _, err := ctlFor(*name)
 	if err != nil {
 		return err
 	}
 	r, err := c.Do(node.CtlReq{
-		Op: "wait", ID: *since, TimeoutSec: int(timeout.Seconds()) + 5,
+		Op: "wait", ID: *since, TimeoutSec: secs,
 	}, nil)
 	if err != nil {
-		// Nothing arriving is not a failure of the mesh, but it is a distinct
-		// outcome a script needs to tell apart from a message.
-		fmt.Fprintln(os.Stderr, "mesh: "+err.Error())
-		os.Exit(3)
+		if errors.Is(err, node.ErrWaitTimeout) {
+			// Nothing arriving is not a failure of the mesh, but a distinct
+			// outcome (exit 3) so scripts can tell a quiet timeout from a dead
+			// daemon (exit 1).
+			fmt.Fprintln(os.Stderr, "mesh: "+err.Error())
+			os.Exit(3)
+		}
+		return err
 	}
 	if *asJSON {
 		return printJSON(r.Msgs)

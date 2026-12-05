@@ -11,10 +11,6 @@ import (
 )
 
 // cmdConnect registers the mesh with every agent harness on this machine.
-//
-// This is the command that decides whether "works with your agents" is true or
-// marketing. It does what it can safely, says plainly what it could not, and
-// prints the exact thing to paste for the rest.
 func cmdConnect(args []string) error {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	name := fs.String("name", "", "the node these harnesses should act as")
@@ -25,9 +21,22 @@ func cmdConnect(args []string) error {
 
 	targets := connect.Targets()
 
+	if *only != "" {
+		valid := false
+		var names []string
+		for _, t := range targets {
+			names = append(names, t.Name)
+			if t.Name == *only {
+				valid = true
+			}
+		}
+		if !valid {
+			return fmt.Errorf("unknown harness %q (valid: %s)", *only, strings.Join(names, ", "))
+		}
+	}
+
 	// Listing is a question about this machine, not about the mesh, so it
-	// works before anyone has joined one -- which is exactly when someone is
-	// most likely to ask it.
+	// works before anyone has joined one.
 	if *list {
 		if *asJSON {
 			var out []connect.Result
@@ -55,10 +64,10 @@ func cmdConnect(args []string) error {
 		return err
 	}
 
-	// The skill is how a harness with no tool-server support still learns the
-	// mesh, and it costs nothing to install for the ones that do.
-	if err := installSkillFiles(); err != nil {
-		fmt.Fprintf(os.Stderr, "note: could not install the join-mesh skill: %v\n", err)
+	// Install the join-mesh skill silently so --json stdout stays valid JSON.
+	skillsInstalled, skillErr := installSkillFiles(*only)
+	if skillErr != nil && !*asJSON {
+		fmt.Fprintf(os.Stderr, "note: could not install the join-mesh skill: %v\n", skillErr)
 	}
 
 	var results []connect.Result
@@ -76,6 +85,10 @@ func cmdConnect(args []string) error {
 	}
 	if *asJSON {
 		return printJSON(results)
+	}
+
+	for _, p := range skillsInstalled {
+		fmt.Printf("  ok    %-28s installed %s\n", "join-mesh skill", p)
 	}
 
 	if found == 0 {
@@ -104,10 +117,6 @@ func cmdConnect(args []string) error {
 	fmt.Printf("\nThese now act as %q on the mesh. Restart any app that was already running.\n", nm)
 	fmt.Println("Ask one of them \"who is on my mesh?\" to check.")
 
-	// A harness reaches the mesh through this node's daemon, so a node that
-	// does not come back after a reboot turns every one of these registrations
-	// into an error message the next morning. Say so here, where the person is
-	// already setting things up, rather than leaving them to find out.
 	if st, serr := service.New().Status(nm); serr == nil && strings.HasPrefix(st, "not installed") {
 		fmt.Printf("\nOne more: %s does not start on its own yet, so these will stop\n", nm)
 		fmt.Println("working after a reboot. Fix it once with:")

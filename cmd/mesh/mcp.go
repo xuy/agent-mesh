@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xuy/agent-mesh/internal/config"
-
 	"github.com/xuy/agent-mesh/internal/node"
 )
 
@@ -32,7 +32,7 @@ type rpcErr struct {
 
 type rpcResp struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
+	ID      json.RawMessage `json:"id"`
 	Result  any             `json:"result,omitempty"`
 	Error   *rpcErr         `json:"error,omitempty"`
 }
@@ -64,6 +64,7 @@ func mcpTools() []toolDef {
 		{"mesh_send", "Tell another agent something without waiting for a reply.", obj(map[string]any{
 			"peer":    str("the peer's name, or @group"),
 			"message": str("what to say"),
+			"thread":  str("optional: groups this with earlier messages"),
 		}, "peer", "message")},
 		{"mesh_waiting", "List questions other agents have asked YOU that are still waiting for an answer. Check this when you finish a task -- a peer may be blocked on you.", obj(map[string]any{})},
 		{"mesh_reply", "Answer a question another agent asked you. Get the id from mesh_waiting.", obj(map[string]any{
@@ -77,15 +78,28 @@ func mcpTools() []toolDef {
 	}
 }
 
+func isNotification(id json.RawMessage) bool {
+	s := strings.TrimSpace(string(id))
+	return s == "" || s == "null"
+}
+
 func cmdMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
 	name := fs.String("name", "", "act as this node")
-	fs.Parse(args)
+	fs.Parse(hoistFlags(fs, args))
 
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	out := json.NewEncoder(os.Stdout)
 
+	var outMu sync.Mutex
+	out := json.NewEncoder(os.Stdout)
+	writeResp := func(resp rpcResp) {
+		outMu.Lock()
+		defer outMu.Unlock()
+		_ = out.Encode(resp)
+	}
+
+	var wg sync.WaitGroup
 	for in.Scan() {
 		line := strings.TrimSpace(in.Text())
 		if line == "" {
@@ -93,35 +107,65 @@ func cmdMCP(args []string) error {
 		}
 		var req rpcReq
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			writeResp(rpcResp{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcErr{Code: -32700, Message: "parse error: " + err.Error()},
+			})
 			continue
 		}
-		resp, send := mcpHandle(req, *name)
-		if send {
-			out.Encode(resp)
+		// JSON-RPC 2.0 notifications carry no id and must never receive a response.
+		if isNotification(req.ID) {
+			continue
 		}
+		// Dispatch tools/call concurrently so a long-running mesh_ask does not
+		// block ping, mesh_status, or parallel tool calls from the harness.
+		if req.Method == "tools/call" {
+			wg.Add(1)
+			go func(r rpcReq) {
+				defer wg.Done()
+				if resp, send := mcpHandle(r, *name); send {
+					writeResp(resp)
+				}
+			}(req)
+			continue
+		}
+		if resp, send := mcpHandle(req, *name); send {
+			writeResp(resp)
+		}
+	}
+	wg.Wait()
+	if err := in.Err(); err != nil {
+		return fmt.Errorf("reading MCP stdin: %w", err)
 	}
 	return nil
 }
 
 func mcpHandle(req rpcReq, nodeName string) (rpcResp, bool) {
+	if isNotification(req.ID) {
+		return rpcResp{}, false
+	}
 	r := rpcResp{JSONRPC: "2.0", ID: req.ID}
 	switch req.Method {
 	case "initialize":
 		var p struct {
 			ProtocolVersion string `json:"protocolVersion"`
 		}
-		json.Unmarshal(req.Params, &p)
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				r.Error = &rpcErr{Code: -32602, Message: "invalid params: " + err.Error()}
+				return r, true
+			}
+		}
 		if p.ProtocolVersion == "" {
 			p.ProtocolVersion = "2025-06-18"
 		}
 		r.Result = map[string]any{
 			"protocolVersion": p.ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "agent-mesh", "version": "0.1.0"},
+			"serverInfo":      map[string]any{"name": "agent-mesh", "version": versionString()},
 			"instructions":    "Other agents are reachable by name. Call mesh_peers to see who is here, mesh_ask to ask one something, and mesh_waiting when you finish a task in case a peer is blocked on you.",
 		}
-	case "notifications/initialized", "notifications/cancelled":
-		return r, false
 	case "ping":
 		r.Result = map[string]any{}
 	case "tools/list":
@@ -131,7 +175,10 @@ func mcpHandle(req rpcReq, nodeName string) (rpcResp, bool) {
 			Name string          `json:"name"`
 			Args json.RawMessage `json:"arguments"`
 		}
-		json.Unmarshal(req.Params, &p)
+		if err := json.Unmarshal(req.Params, &p); err != nil || p.Name == "" {
+			r.Error = &rpcErr{Code: -32602, Message: "invalid tools/call params"}
+			return r, true
+		}
 		text, isErr := mcpCall(nodeName, p.Name, p.Args)
 		r.Result = map[string]any{
 			"content": []map[string]any{{"type": "text", "text": text}},
@@ -154,7 +201,11 @@ func mcpCall(nodeName, tool string, raw json.RawMessage) (string, bool) {
 		Answer   string `json:"answer"`
 		Limit    int    `json:"limit"`
 	}
-	json.Unmarshal(raw, &a)
+	if len(raw) > 0 && strings.TrimSpace(string(raw)) != "null" {
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return "invalid tool arguments: " + err.Error(), true
+		}
+	}
 
 	c, nm, err := ctlFor(nodeName)
 	if err != nil {
@@ -178,8 +229,6 @@ func mcpCall(nodeName, tool string, raw json.RawMessage) (string, bool) {
 		if len(r.Peers) == 0 {
 			return "No other agents are on the mesh right now.", false
 		}
-		// Only what helps a model choose who to ask. The roster also carries
-		// keys and a long relay address, which are the daemon's business.
 		type peerView struct {
 			Name   string   `json:"name"`
 			Agent  string   `json:"agent,omitempty"`
@@ -196,6 +245,9 @@ func mcpCall(nodeName, tool string, raw json.RawMessage) (string, bool) {
 		r, err := c.Do(node.CtlReq{Op: "status"}, nil)
 		return jsonOr(r.Status, err)
 	case "mesh_ask":
+		if strings.TrimSpace(a.Peer) == "" || strings.TrimSpace(a.Question) == "" {
+			return "mesh_ask requires both peer and question", true
+		}
 		if a.Timeout <= 0 {
 			a.Timeout = 300
 		}
@@ -206,6 +258,9 @@ func mcpCall(nodeName, tool string, raw json.RawMessage) (string, bool) {
 		}
 		return answer, false
 	case "mesh_send":
+		if strings.TrimSpace(a.Peer) == "" || strings.TrimSpace(a.Message) == "" {
+			return "mesh_send requires both peer and message", true
+		}
 		targets := []string{a.Peer}
 		if config.IsGroup(a.Peer) {
 			targets, err = expandGroup(nm, a.Peer, c)
@@ -213,15 +268,21 @@ func mcpCall(nodeName, tool string, raw json.RawMessage) (string, bool) {
 				return err.Error(), true
 			}
 		}
-		var sent []string
+		var lines []string
+		failed := 0
 		for _, to := range targets {
 			r, err := c.Do(node.CtlReq{Op: "tell", To: to, Body: a.Message, Thread: a.Thread, TimeoutSec: 60}, nil)
 			if err != nil {
-				return err.Error(), true
+				failed++
+				lines = append(lines, fmt.Sprintf("%s: %v", to, err))
+				continue
 			}
-			sent = append(sent, r.Body)
+			lines = append(lines, r.Body)
 		}
-		return strings.Join(sent, "\n"), false
+		if failed == len(targets) {
+			return strings.Join(lines, "\n"), true
+		}
+		return strings.Join(lines, "\n"), false
 	case "mesh_waiting":
 		r, err := c.Do(node.CtlReq{Op: "waiting"}, nil)
 		if err != nil {
@@ -232,6 +293,9 @@ func mcpCall(nodeName, tool string, raw json.RawMessage) (string, bool) {
 		}
 		return jsonOr(r.Waiting, nil)
 	case "mesh_reply":
+		if strings.TrimSpace(a.ID) == "" || strings.TrimSpace(a.Answer) == "" {
+			return "mesh_reply requires both id and answer", true
+		}
 		r, err := c.Do(node.CtlReq{Op: "reply", ID: a.ID, Body: a.Answer}, nil)
 		if err != nil {
 			return err.Error(), true

@@ -1,7 +1,7 @@
 // Command mesh is the whole agent mesh: control plane, node daemon, and the
 // client an agent uses to talk to its peers.
 //
-// It is written to be driven by an agent, not only a human: every command takes
+// It is written to be driven by an agent, not only a human: query commands take
 // --json, every error names the command that fixes it, and `mesh guide` prints
 // everything a fresh agent needs to know without reading this source.
 package main
@@ -32,6 +32,7 @@ const usage = `mesh -- a named mesh for agents, over an encrypted peer-to-peer l
   mesh trust                  what each peer is allowed to do here
   mesh allow / deny <peer>    let a peer ask this node to work, or stop it
   mesh block / unblock <peer> refuse a peer entirely
+  mesh verify / forget <peer> confirm a peer's fingerprint, or drop a rebuilt one
   mesh log                    what peers have asked of you, refusals included
   mesh status                 this node
   mesh doctor                 what is wrong and what to run next
@@ -42,6 +43,7 @@ Setting up:
   mesh invite --lan           add a machine on this network: it needs one code
   mesh invite                 add a machine anywhere: it needs one string
   mesh connect                register the mesh with the agents installed here
+  mesh install-skill          write the join-mesh skill into local agent skill dirs
   mesh service install        keep this node running across reboots and crashes
   mesh up / mesh down         run or stop this node's daemon by hand
   mesh mcp                    serve the mesh as tools, for a harness that wants them

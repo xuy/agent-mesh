@@ -1,27 +1,27 @@
 // Package pair hands a mesh invite from one machine to another over the local
 // network, so a person carries a short code instead of a long string.
 //
-// An invite has to reach the joining machine somehow. Across the internet
-// something must be carried by hand -- two machines that have never met, with
-// no server vouching for either, have no other way to establish that they mean
-// each other. But two machines on the same network can find each other, and
-// then the only thing a person needs to carry is proof that they are standing
-// at both: a short code.
-//
-// The code is the whole security of the exchange, so the invite is encrypted
-// under a key derived from it with argon2id. Someone who captures the exchange
-// must brute-force the code at roughly a tenth of a second per guess against a
-// 40-bit space, and the offer is open for minutes, not forever.
+// Two machines on the same network can find each other via multicast, and then
+// prove they share a short pairing code using an ephemeral X25519 exchange
+// combined with argon2id. A passive observer on the LAN cannot brute-force the
+// code offline (X25519 hides the session key), an active attacker is capped to
+// a handful of online guesses, and the invite is never sent until the joiner
+// proves knowledge of the code.
 package pair
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xuy/agent-mesh/internal/config"
@@ -41,6 +41,9 @@ const (
 
 	probeKind = "agent-mesh/probe/1"
 	offerKind = "agent-mesh/offer/1"
+
+	maxConcurrentHandoffs = 2
+	maxFailedAttempts     = 10
 )
 
 // codeAlphabet never contains both halves of a pair people misread when copying
@@ -48,18 +51,27 @@ const (
 // each is what matters, not avoiding the characters themselves.
 const codeAlphabet = "23456789ACDEFHJKMNPQRTUWXY"
 
-// CodeLength is 8 characters over a 26-symbol alphabet, about 37 bits. Short
-// enough to read across a desk, long enough that argon2id makes guessing it
-// impractical within the minutes an offer stays open.
+// CodeLength is 8 characters over a 26-symbol alphabet, about 37.6 bits.
 const CodeLength = 8
 
-// NewCode returns a fresh pairing code.
+// NewCode returns a fresh unbiased pairing code.
 func NewCode() string {
-	b := make([]byte, CodeLength)
-	rand.Read(b)
+	// Largest multiple of len(codeAlphabet) (26) below 256 is 234 (9*26).
+	const limit = 256 - (256 % len(codeAlphabet))
 	out := make([]byte, CodeLength)
-	for i, v := range b {
-		out[i] = codeAlphabet[int(v)%len(codeAlphabet)]
+	buf := make([]byte, 32)
+	for i := 0; i < CodeLength; {
+		_, _ = rand.Read(buf)
+		for _, v := range buf {
+			if int(v) >= limit {
+				continue
+			}
+			out[i] = codeAlphabet[int(v)%len(codeAlphabet)]
+			i++
+			if i == CodeLength {
+				break
+			}
+		}
 	}
 	return string(out)
 }
@@ -76,12 +88,27 @@ func NormalizeCode(s string) string {
 	return b.String()
 }
 
-// key derives the exchange key from the code and the joiner's nonce.
-func key(code string, salt []byte) *[32]byte {
-	k := argon2.IDKey([]byte(NormalizeCode(code)), salt, 1, 64*1024, 4, 32)
+// deriveSessionKey mixes the ephemeral X25519 shared secret with the
+// argon2id-stretched pairing code.
+func deriveSessionKey(code string, salt, shared []byte) [32]byte {
+	codeKey := argon2.IDKey([]byte(NormalizeCode(code)), salt, 1, 64*1024, 4, 32)
+	h := sha256.New()
+	h.Write([]byte("agent-mesh/pair/v2"))
+	h.Write(salt)
+	h.Write(shared)
+	h.Write(codeKey)
 	var out [32]byte
-	copy(out[:], k)
-	return &out
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func clientProof(sessionKey *[32]byte, salt, serverPub, clientPub []byte) []byte {
+	mac := hmac.New(sha256.New, sessionKey[:])
+	mac.Write([]byte("client-proof"))
+	mac.Write(salt)
+	mac.Write(serverPub)
+	mac.Write(clientPub)
+	return mac.Sum(nil)
 }
 
 type probe struct {
@@ -103,8 +130,9 @@ type Offering struct {
 	pc     net.PacketConn
 	tcp    net.Listener
 	taken  chan string
+	sem    chan struct{}
+	fails  atomic.Int32
 	closed sync.Once
-	done   chan struct{}
 }
 
 // Offer starts announcing this mesh on the local network and serving its
@@ -124,7 +152,8 @@ func OfferOn(m config.Mesh, code, addr string, announce bool, logf func(string, 
 	}
 	o := &Offering{
 		Code: code, mesh: m, logf: logf, tcp: tcp,
-		taken: make(chan string, 1), done: make(chan struct{}),
+		taken: make(chan string, 1),
+		sem:   make(chan struct{}, maxConcurrentHandoffs),
 	}
 
 	if !announce {
@@ -141,9 +170,7 @@ func OfferOn(m config.Mesh, code, addr string, announce bool, logf func(string, 
 }
 
 // listenForProbes joins the discovery group on every interface that can carry
-// multicast. Joining on the system default alone is not enough: a machine with
-// a VPN, a container bridge or several NICs routinely defaults to the wrong
-// one, and the failure is silent.
+// multicast.
 func (o *Offering) listenForProbes() error {
 	group, err := net.ResolveUDPAddr("udp4", DiscoveryAddr)
 	if err != nil {
@@ -186,9 +213,17 @@ func multicastInterfaces() []net.Interface {
 	return out
 }
 
+func (o *Offering) port() int {
+	if ta, ok := o.tcp.Addr().(*net.TCPAddr); ok && ta.Port > 0 {
+		return ta.Port
+	}
+	return HandoffPort
+}
+
 // announce answers discovery probes with this mesh's name and handoff port.
 func (o *Offering) announce() {
 	buf := make([]byte, 1024)
+	port := o.port()
 	for {
 		n, from, err := o.pc.ReadFrom(buf)
 		if err != nil {
@@ -198,41 +233,83 @@ func (o *Offering) announce() {
 		if json.Unmarshal(buf[:n], &p) != nil || p.Kind != probeKind {
 			continue
 		}
-		reply, _ := json.Marshal(offer{Kind: offerKind, Mesh: o.mesh.Name, Port: HandoffPort})
-		// Answer point to point: everyone on the network may hear the
-		// question, but only the asker needs the answer.
-		o.pc.WriteTo(reply, from)
+		reply, _ := json.Marshal(offer{Kind: offerKind, Mesh: o.mesh.Name, Port: port})
+		_, _ = o.pc.WriteTo(reply, from)
 	}
 }
 
-// serve hands the encrypted invite to a caller that knows the code.
+// serve hands the encrypted invite to a caller that proves it knows the code.
 func (o *Offering) serve() {
 	for {
 		c, err := o.tcp.Accept()
 		if err != nil {
 			return
 		}
-		go o.handoff(c)
+		select {
+		case o.sem <- struct{}{}:
+			go func(conn net.Conn) {
+				defer func() { <-o.sem }()
+				o.handoff(conn)
+			}(c)
+		default:
+			c.Close()
+		}
 	}
 }
 
 func (o *Offering) handoff(c net.Conn) {
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 
 	salt := make([]byte, 16)
-	if _, err := readFull(c, salt); err != nil {
+	if _, err := rand.Read(salt); err != nil {
+		return
+	}
+	sPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return
+	}
+	sPub := sPriv.PublicKey().Bytes()
+
+	// Step 1: send server salt (16B) + server ephemeral X25519 pubkey (32B).
+	hello := make([]byte, 0, len(salt)+len(sPub))
+	hello = append(hello, salt...)
+	hello = append(hello, sPub...)
+	if _, err := c.Write(hello); err != nil {
 		return
 	}
 
+	// Step 2: read client ephemeral X25519 pubkey (32B) + key-confirmation HMAC (32B).
+	reply := make([]byte, 64)
+	if _, err := io.ReadFull(c, reply); err != nil {
+		return
+	}
+	cPubBytes, gotProof := reply[:32], reply[32:]
+	cPub, err := ecdh.X25519().NewPublicKey(cPubBytes)
+	if err != nil {
+		o.recordFailure()
+		return
+	}
+	shared, err := sPriv.ECDH(cPub)
+	if err != nil {
+		o.recordFailure()
+		return
+	}
+
+	sk := deriveSessionKey(o.Code, salt, shared)
+	wantProof := clientProof(&sk, salt, sPub, cPubBytes)
+	if !hmac.Equal(gotProof, wantProof) {
+		o.recordFailure()
+		return
+	}
+
+	// Step 3: caller proved knowledge of the code; seal and send the invite.
 	invite := []byte(o.mesh.Invite())
 	var nonce [24]byte
-	rand.Read(nonce[:])
-	sealed := secretbox.Seal(nonce[:], invite, &nonce, key(o.Code, salt))
-
-	// Whether the caller knew the code is decided on their side, by whether
-	// this opens. Answering identically either way means a wrong guess learns
-	// nothing beyond "something is here", which discovery already said.
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return
+	}
+	sealed := secretbox.Seal(nonce[:], invite, &nonce, &sk)
 	if _, err := c.Write(sealed); err != nil {
 		return
 	}
@@ -241,6 +318,13 @@ func (o *Offering) handoff(c net.Conn) {
 	select {
 	case o.taken <- host:
 	default:
+	}
+}
+
+func (o *Offering) recordFailure() {
+	if o.fails.Add(1) >= maxFailedAttempts {
+		o.logf("closing pairing offer after %d failed code attempts", maxFailedAttempts)
+		o.Close()
 	}
 }
 
@@ -253,7 +337,6 @@ func (o *Offering) Taken() <-chan string { return o.taken }
 // Close stops offering.
 func (o *Offering) Close() {
 	o.closed.Do(func() {
-		close(o.done)
 		o.tcp.Close()
 		if o.pc != nil {
 			o.pc.Close()
@@ -268,11 +351,6 @@ type Found struct {
 }
 
 // Discover looks for meshes offering an invite on this network.
-//
-// The probe goes out once per interface rather than once overall, because the
-// route a multicast packet takes by default is frequently not the one the other
-// machine is on -- and the symptom is silence, which is the worst kind of bug
-// to hand a person who is just trying to pair two computers.
 func Discover(ctx context.Context, wait time.Duration) ([]Found, error) {
 	group, err := net.ResolveUDPAddr("udp4", DiscoveryAddr)
 	if err != nil {
@@ -306,16 +384,22 @@ func Discover(ctx context.Context, wait time.Duration) ([]Found, error) {
 	}
 
 	deadline := time.Now().Add(wait)
-	c.SetReadDeadline(deadline)
+	_ = c.SetReadDeadline(deadline)
+	stopCancel := context.AfterFunc(ctx, func() { _ = c.SetReadDeadline(time.Now()) })
+	defer stopCancel()
+
 	seen := map[string]bool{}
 	var out []Found
 	buf := make([]byte, 1024)
 	for {
 		if ctx.Err() != nil {
-			break
+			return out, ctx.Err()
 		}
 		n, from, err := c.ReadFrom(buf)
 		if err != nil {
+			if ctx.Err() != nil {
+				return out, ctx.Err()
+			}
 			break
 		}
 		var o offer
@@ -336,13 +420,13 @@ func Discover(ctx context.Context, wait time.Duration) ([]Found, error) {
 	return out, nil
 }
 
-// Fetch collects the invite from an offering machine, decrypting it with the
-// code. A wrong code is indistinguishable from a wrong machine, which is why
-// this can be tried against every responder.
+// Fetch collects the invite from an offering machine, proving knowledge of the
+// code before the invite is released.
 func Fetch(ctx context.Context, addr, code string) (config.Mesh, error) {
 	var m config.Mesh
-	if !strings.Contains(addr, ":") {
-		addr = net.JoinHostPort(addr, fmt.Sprint(HandoffPort))
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		host := strings.Trim(addr, "[]")
+		addr = net.JoinHostPort(host, fmt.Sprint(HandoffPort))
 	}
 	d := net.Dialer{Timeout: 10 * time.Second}
 	c, err := d.DialContext(ctx, "tcp", addr)
@@ -350,51 +434,54 @@ func Fetch(ctx context.Context, addr, code string) (config.Mesh, error) {
 		return m, fmt.Errorf("cannot reach %s: %w", addr, err)
 	}
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+	stopCancel := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Now()) })
+	defer stopCancel()
 
-	salt := make([]byte, 16)
-	rand.Read(salt)
-	if _, err := c.Write(salt); err != nil {
+	// Step 1: read server salt (16B) + server ephemeral pubkey (32B).
+	hello := make([]byte, 48)
+	if _, err := io.ReadFull(c, hello); err != nil {
+		return m, fmt.Errorf("%s did not offer an invite", addr)
+	}
+	salt, sPubBytes := hello[:16], hello[16:]
+	sPub, err := ecdh.X25519().NewPublicKey(sPubBytes)
+	if err != nil {
+		return m, fmt.Errorf("%s sent an invalid pairing handshake", addr)
+	}
+
+	// Step 2: compute ephemeral shared secret + proof and send client pubkey + proof.
+	cPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return m, err
+	}
+	cPubBytes := cPriv.PublicKey().Bytes()
+	shared, err := cPriv.ECDH(sPub)
+	if err != nil {
+		return m, err
+	}
+	sk := deriveSessionKey(code, salt, shared)
+	proof := clientProof(&sk, salt, sPubBytes, cPubBytes)
+
+	resp := make([]byte, 0, len(cPubBytes)+len(proof))
+	resp = append(resp, cPubBytes...)
+	resp = append(resp, proof...)
+	if _, err := c.Write(resp); err != nil {
 		return m, err
 	}
 
-	sealed, err := readAll(c, 64*1024)
-	if err != nil || len(sealed) < 25 {
-		return m, fmt.Errorf("%s did not offer an invite", addr)
+	// Step 3: receive sealed invite (empty/EOF means the server rejected our proof).
+	sealed, err := io.ReadAll(io.LimitReader(c, 64*1024))
+	if err != nil {
+		return m, fmt.Errorf("reading invite from %s: %w", addr, err)
+	}
+	if len(sealed) < 25 {
+		return m, fmt.Errorf("that code does not match the machine at %s", addr)
 	}
 	var nonce [24]byte
 	copy(nonce[:], sealed[:24])
-	plain, ok := secretbox.Open(nil, sealed[24:], &nonce, key(code, salt))
+	plain, ok := secretbox.Open(nil, sealed[24:], &nonce, &sk)
 	if !ok {
 		return m, fmt.Errorf("that code does not match the machine at %s", addr)
 	}
 	return config.ParseInvite(string(plain))
-}
-
-func readFull(c net.Conn, b []byte) (int, error) {
-	got := 0
-	for got < len(b) {
-		n, err := c.Read(b[got:])
-		got += n
-		if err != nil {
-			return got, err
-		}
-	}
-	return got, nil
-}
-
-func readAll(c net.Conn, max int) ([]byte, error) {
-	var out []byte
-	buf := make([]byte, 4096)
-	for len(out) < max {
-		n, err := c.Read(buf)
-		out = append(out, buf[:n]...)
-		if err != nil {
-			if len(out) > 0 {
-				return out, nil
-			}
-			return nil, err
-		}
-	}
-	return out, nil
 }

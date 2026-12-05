@@ -10,7 +10,7 @@ import (
 )
 
 func testMesh() config.Mesh {
-	return config.Mesh{Name: "noah", Hub: "tcoSOMEADDRESS", Join: "joinkey123"}
+	return config.Mesh{Name: "home", Hub: "tcoSOMEADDRESS", Join: "joinkey123"}
 }
 
 func TestHandoffDeliversTheInvite(t *testing.T) {
@@ -46,6 +46,12 @@ func TestWrongCodeGetsNothing(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "code does not match") {
 		t.Fatalf("unhelpful error: %v", err)
+	}
+	// A wrong code must NOT signal Taken() or shut down the offer early.
+	select {
+	case host := <-o.Taken():
+		t.Fatalf("a wrong code falsely signaled Taken(%q)", host)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 

@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"encoding/csv"
 	"encoding/xml"
 	"fmt"
 	"os"
@@ -57,6 +58,9 @@ func taskName(name string) string { return `\` + label(name) }
 // element -- so a node using a custom location needs it set as a user
 // environment variable.
 func (s schtasks) Install(name, exe string) error {
+	if err := config.ValidateNodeName(name); err != nil {
+		return err
+	}
 	who, err := user.Current()
 	if err != nil {
 		return fmt.Errorf("cannot tell which user to run as: %w", err)
@@ -72,7 +76,12 @@ func (s schtasks) Install(name, exe string) error {
 		return fmt.Errorf("writing the task definition: %w", err)
 	}
 	path := f.Name()
-	defer os.Remove(path)
+	keepXML := false
+	defer func() {
+		if !keepXML {
+			os.Remove(path)
+		}
+	}()
 	_, err = f.Write(utf16LE(doc))
 	if cerr := f.Close(); err == nil {
 		err = cerr
@@ -88,15 +97,14 @@ func (s schtasks) Install(name, exe string) error {
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if strings.Contains(msg, "Access is denied") {
+			keepXML = true
 			return fmt.Errorf("Task Scheduler refused the task: %s\n"+
 				"run this from an elevated shell, or install it by hand from %s", msg, path)
 		}
 		return fmt.Errorf("schtasks refused the task: %v: %s", err, msg)
 	}
-	if config.Home() != "" {
-		// Best effort: start it now so the node does not wait for a logon.
-		exec.Command("schtasks", "/Run", "/TN", taskName(name)).Run()
-	}
+	// Best effort: start it now so the node does not wait for a logon.
+	_ = exec.Command("schtasks", "/Run", "/TN", taskName(name)).Run()
 	return nil
 }
 
@@ -119,7 +127,7 @@ func taskXML(username, exe, node string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	args, err := esc(fmt.Sprintf("up --name %s --foreground", node))
+	args, err := esc(fmt.Sprintf(`up --name "%s" --foreground`, node))
 	if err != nil {
 		return "", err
 	}
@@ -197,23 +205,35 @@ func utf16LE(s string) []byte {
 }
 
 func (s schtasks) Uninstall(name string) error {
-	exec.Command("schtasks", "/End", "/TN", taskName(name)).Run()
+	if err := config.ValidateNodeName(name); err != nil {
+		return err
+	}
+	// Check existence before deleting so uninstalling an absent task succeeds
+	// regardless of Windows UI language.
+	if err := exec.Command("schtasks", "/Query", "/TN", taskName(name)).Run(); err != nil {
+		return nil
+	}
+	_ = exec.Command("schtasks", "/End", "/TN", taskName(name)).Run()
 	out, err := exec.Command("schtasks", "/Delete", "/F", "/TN", taskName(name)).CombinedOutput()
-	if err != nil && !strings.Contains(string(out), "cannot find") {
+	if err != nil {
 		return fmt.Errorf("schtasks: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
 func (s schtasks) Status(name string) (string, error) {
-	out, err := exec.Command("schtasks", "/Query", "/TN", taskName(name), "/FO", "LIST").CombinedOutput()
+	if err := config.ValidateNodeName(name); err != nil {
+		return "", err
+	}
+	// CSV output has stable column positions (TaskName, Next Run Time, Status)
+	// across Windows locales.
+	out, err := exec.Command("schtasks", "/Query", "/TN", taskName(name), "/FO", "CSV", "/NH").CombinedOutput()
 	if err != nil {
 		return "not installed", nil
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "Status:") {
-			return "installed, " + strings.TrimSpace(strings.SplitN(line, ":", 2)[1]), nil
-		}
+	recs, rerr := csv.NewReader(bytes.NewReader(out)).ReadAll()
+	if rerr == nil && len(recs) > 0 && len(recs[0]) >= 3 && strings.TrimSpace(recs[0][2]) != "" {
+		return "installed, " + strings.TrimSpace(recs[0][2]), nil
 	}
 	return "installed", nil
 }

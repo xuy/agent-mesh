@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,12 +24,8 @@ import (
 //   - synchronously, by returning the answer in the response body;
 //   - asynchronously, by acknowledging with an empty body, in which case the
 //     question parks until someone runs `mesh reply <id>`.
-//
-// The second case is what makes this work for an agent that receives a message
-// into a chat session and answers minutes later, which is the normal shape of a
-// resident assistant.
 type Webhook struct {
-	// URL is the local endpoint to POST to, e.g. OpenClaw's Gateway at
+	// URL is the local endpoint to POST to, e.g.
 	// http://127.0.0.1:8080/api/sessions/main/messages
 	URL string
 
@@ -45,24 +42,45 @@ type Webhook struct {
 	// Box parks questions that are not answered in the response.
 	Box *Mailbox
 
+	once   sync.Once
+	box    *Mailbox
 	client *http.Client
+}
+
+func (w *Webhook) init() {
+	w.once.Do(func() {
+		if w.Box != nil {
+			w.box = w.Box
+		} else {
+			w.box = NewMailbox()
+		}
+		t := w.Timeout
+		if t == 0 {
+			t = 30 * time.Second
+		}
+		w.client = &http.Client{
+			Timeout: t,
+			// Refuse redirects so auth headers are never forwarded to another host.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	})
 }
 
 func (w *Webhook) Kind() string { return "webhook" }
 
 // Mailbox exposes the parking area so `mesh reply` can answer a question the
 // endpoint acknowledged but did not answer.
-func (w *Webhook) Mailbox() *Mailbox { return w.Box }
+func (w *Webhook) Mailbox() *Mailbox {
+	w.init()
+	return w.box
+}
 
 // delivery is the JSON posted to the endpoint.
-//
-// ReplyWith is deliberately part of the payload: it tells the receiving agent
-// exactly how to answer, so any agent that can read JSON and run a command can
-// join the mesh without an integration written for it.
 type delivery struct {
 	ID        string `json:"id"`
 	From      string `json:"from"`
-	Mesh      string `json:"mesh,omitempty"`
 	Thread    string `json:"thread,omitempty"`
 	Body      string `json:"body"`
 	ReplyWith string `json:"reply_with"`
@@ -70,16 +88,7 @@ type delivery struct {
 }
 
 func (w *Webhook) Handle(ctx context.Context, r Request, emit Emit) (string, error) {
-	if w.Box == nil {
-		w.Box = NewMailbox()
-	}
-	if w.client == nil {
-		t := w.Timeout
-		if t == 0 {
-			t = 30 * time.Second
-		}
-		w.client = &http.Client{Timeout: t}
-	}
+	w.init()
 
 	payload, err := json.Marshal(delivery{
 		ID: r.ID, From: r.From, Thread: r.Thread, Body: r.Body,
@@ -96,31 +105,43 @@ func (w *Webhook) Handle(ctx context.Context, r Request, emit Emit) (string, err
 		return "", fmt.Errorf("webhook URL is not usable: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if name, value, ok := strings.Cut(w.Header, ":"); ok {
+	if strings.TrimSpace(w.Header) != "" {
+		name, value, ok := strings.Cut(w.Header, ":")
+		if !ok || strings.TrimSpace(name) == "" {
+			return "", fmt.Errorf("webhook header %q must be in \"Name: Value\" form", w.Header)
+		}
 		req.Header.Set(strings.TrimSpace(name), strings.TrimSpace(value))
 	}
 
+	// Park before sending the POST so a fast resident agent calling `mesh reply`
+	// while the HTTP request is still completing never races ahead of us.
+	wait, unpark := w.box.Park(r)
+
 	resp, err := w.client.Do(req)
 	if err != nil {
+		unpark()
 		return "", fmt.Errorf("could not reach the local agent at %s: %w", w.URL, err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if rerr != nil {
+		unpark()
+		return "", fmt.Errorf("reading response from %s: %w", w.URL, rerr)
+	}
 
 	if resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > 500 {
-			msg = msg[:500] + "..."
-		}
+		unpark()
+		msg := truncateRunes(strings.TrimSpace(string(body)), 500)
 		return "", fmt.Errorf("the local agent rejected the message (%s): %s", resp.Status, msg)
 	}
 
 	if answer := extractAnswer(body); answer != "" && !w.Async {
+		unpark()
 		return answer, nil
 	}
 	// Delivered but not answered: the agent has it, and will answer in its own
 	// time with `mesh reply`.
-	return w.Box.Handle(ctx, r, emit)
+	return wait(ctx)
 }
 
 // extractAnswer pulls a reply out of the response, accepting either plain text
@@ -152,22 +173,39 @@ func extractAnswer(body []byte) string {
 type Notify struct {
 	Cmd string
 	Box *Mailbox
+
+	once sync.Once
+	box  *Mailbox
+}
+
+func (n *Notify) init() {
+	n.once.Do(func() {
+		if n.Box != nil {
+			n.box = n.Box
+		} else {
+			n.box = NewMailbox()
+		}
+	})
 }
 
 func (n *Notify) Kind() string { return "notify" }
 
-func (n *Notify) Mailbox() *Mailbox { return n.Box }
+func (n *Notify) Mailbox() *Mailbox {
+	n.init()
+	return n.box
+}
 
 func (n *Notify) Handle(ctx context.Context, r Request, emit Emit) (string, error) {
-	if n.Box == nil {
-		n.Box = NewMailbox()
-	}
+	n.init()
+	// Park before running the notifier so any script triggered by it can
+	// immediately see `mesh waiting` and call `mesh reply`.
+	wait, _ := n.box.Park(r)
 	if n.Cmd != "" {
 		// Best effort and bounded: a broken notifier must not swallow the
 		// question or block the peer waiting on it.
 		nctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		(&Exec{Cmd: n.Cmd}).Handle(nctx, r, nil)
+		_, _ = (&Exec{Cmd: n.Cmd}).Handle(nctx, r, nil)
 		cancel()
 	}
-	return n.Box.Handle(ctx, r, emit)
+	return wait(ctx)
 }
