@@ -29,6 +29,23 @@
 | `internal/adapter/` | Inbound `ask` handlers: `Mailbox`, `Exec` (process-group isolated), `Webhook`, `Notify` |
 | `internal/policy/` | TOFU key pinning, allow/deny/block rules, per-peer token bucket rate limiter |
 | `internal/spool/` | Per-peer sender-side disk queue for offline `tell` delivery |
-| `internal/pair/` | LAN multicast discovery + ephemeral X25519 / argon2id authenticated invite handoff |
+| `internal/pair/` | LAN multicast discovery, Knock & Approve (X25519 + 4-digit SAS), LAN code pairing (X25519 + argon2id), and phone-bridged Reverse QR |
 | `internal/connect/` | Safe auto-registration with local agent harnesses |
 | `internal/service/` | `launchd`, `systemd`, and Windows Task Scheduler backends |
+
+## Build & verify
+
+```sh
+make build            # build ./bin/mesh
+make install          # atomic install to ~/.local/bin/mesh (preserves macOS code signature)
+go test -race ./...   # unit + concurrency tests
+make crosscheck       # static builds for darwin/linux/windows x amd64/arm64
+./demo/smoke.sh       # 27 end-to-end checks on throwaway nodes over real tunnels
+```
+
+## Known limits
+
+- `ask` to an offline peer fails fast; only `send` queues in the sender-side outbox.
+- Public DERP relays are best-effort fallback; self-hosted DERP map flags are not wired yet.
+- Discovery has a single coordinator (existing peers continue talking off cached rosters while it is down).
+- Blocking is enforced per message above WireGuard (tailcat does not support revoking an allowlisted key without restart).

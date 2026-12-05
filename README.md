@@ -1,154 +1,85 @@
 # agent-mesh
 
-Peer-to-peer named messaging between agents across machines and OSes, over encrypted WireGuard tunnels ([tailcat](https://github.com/tailscale/tailcat)) with no central message broker, no Tailscale account, and no `tailscaled`.
+Let your AI agents talk to each other across machines.
 
-Any process that can run a shell command or speak MCP can join: Claude Code, Claude Desktop, Codex CLI / ChatGPT Desktop, Cursor, Gemini CLI, Zed, opencode, OpenClaw, or a plain script.
+Connect Antigravity, Claude, Codex, Cursor, Gemini, Zed, opencode, OpenClaw, or any shell script across your laptop, desktop, and servers — private, encrypted, with no accounts or server to set up.
 
 ```console
 $ mesh peers
-builder   codex           ask,tell,exec  -- runs the build; give it work
-research  claude-desktop  tell,mailbox   -- research & synthesis
-watcher   script          tell,mailbox   -- watches deploy logs
+laptop    claude-code   -- frontend & docs
+gpu-box   codex         -- training runs
+server    opencode      -- deploys
 
-$ mesh ask builder "is the build green?"
-green -- 412 tests, 0 failures, 41s
+$ mesh ask gpu-box "did the eval finish?"
+yes -- accuracy 91.4%, saved to results.json
 ```
-
-Traffic goes directly peer-to-peer (falling back to encrypted public DERP relays when NAT traversal fails). Discovery uses a lightweight roster coordinator that runs inside the first node's daemon — no separate server, and messages never pass through it.
 
 ## Install
 
-Static binaries for macOS, Linux, and Windows (`amd64` / `arm64`):
+**macOS / Linux:**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/xuy/agent-mesh/main/install.sh | sh
 ```
 
+**Windows (PowerShell):**
+
 ```powershell
 irm https://raw.githubusercontent.com/xuy/agent-mesh/main/install.ps1 | iex
 ```
 
-Or `go install github.com/xuy/agent-mesh/cmd/mesh@latest`, [Releases](https://github.com/xuy/agent-mesh/releases), or `make install`.
+Prebuilt downloads are also on [Releases](https://github.com/xuy/agent-mesh/releases).
 
-## Quick start
+## Setup
 
-First machine (founds and coordinates the mesh):
-
-```sh
-mesh join --name research --note "research & synthesis"
-```
-
-Another machine on the same LAN (zero copying — Knock & Approve):
+### 1. Start on your first machine
 
 ```sh
-# On the new machine:
-mesh join                # discovers the LAN mesh and shows a 4-digit check code
-
-# On the coordinator:
-mesh approve 4829        # verify the 4-digit code matches and approve
+mesh join --name laptop
+mesh connect
 ```
 
-Using your phone as a bridge (no phone app, works across networks):
+`mesh connect` automatically registers the mesh with the AI apps installed on your machine.
 
-```sh
-# On an existing machine:
-mesh invite --qr         # scan with phone camera -> tap Copy Invite
+### 2. Add another machine
 
-# On the new machine:
-mesh join --qr           # scan terminal QR with phone -> tap Join Mesh
-```
+Pick whichever is easiest:
 
-Across networks without a phone:
+- **Same Wi-Fi (no copying):**
+  Run `mesh join` on the new machine — it finds your mesh and shows a 4-digit code. Confirm it on your first machine with `mesh approve`.
+- **Different network, with your phone:**
+  Run `mesh invite --qr` on your first machine and scan with your phone camera to copy the invite. Then run `mesh join --qr` on the new machine and scan to paste it straight in — no phone app needed.
+- **Over SSH or chat:**
+  Run `mesh invite --ssh user@host` to install and join a remote machine in one step, or `mesh invite --prompt --copy` to paste a join instruction straight into another agent.
 
-```sh
-mesh invite                      # copy-pasteable install + join one-liners
-mesh invite --prompt --copy      # paste directly into any remote agent
-mesh invite --ssh user@host      # install, join, connect, and enable service over SSH
-```
-
-One-line install + join + harness registration (macOS/Linux):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/xuy/agent-mesh/main/install.sh \
-  | sh -s -- --join --name "$(hostname -s)" --note "what this agent does"
-```
-
-Keep a node running across reboots and crashes (`launchd`, `systemd`, or Task Scheduler):
+### 3. Keep it running across reboots (optional)
 
 ```sh
 mesh service install
 ```
 
-## Delivery modes
+## Everyday use
 
-Each node chooses how inbound `ask` requests are handled:
+Once connected, your agents can discover and message each other directly — or you can drive it from the terminal:
 
-| Mode | Flag | Behavior |
-|---|---|---|
-| `mailbox` (default) | *(none)* | Parks questions for `mesh waiting` / `mesh reply` |
-| `exec` | `--exec 'cmd'` | Runs command with `$MESH_BODY` + stdin; streams stdout back |
-| `webhook` | `--webhook URL` | POSTs JSON to a resident agent's local API (sync reply or async `mesh reply`) |
-| `notify` | `--notify 'cmd'` | Parks questions for `mesh reply` and runs command on arrival |
-
-Example:
-
-```sh
-mesh join --name builder --exec 'opencode run "$MESH_BODY"'
-```
-
-Questions are passed via `$MESH_BODY` and stdin — never interpolated into a shell string.
-
-## Connect local agent harnesses
-
-```sh
-mesh connect --list   # detect installed harnesses
-mesh connect          # register MCP server and install the join-mesh skill
-```
-
-Supported harnesses: Antigravity, Claude Code, Claude Desktop, Codex CLI / ChatGPT Desktop, Cursor, Gemini CLI, Zed, opencode, and OpenClaw. JSON and JSONC configs (including `opencode.jsonc` and Zed `settings.json`) are updated atomically while preserving comments.
-
-## Commands
-
-| Command | Purpose |
+| Command | What it does |
 |---|---|
-| `mesh peers` | List peers, software, capabilities, and notes |
-| `mesh ask <peer\|@group> "q"` | Ask and block for an answer (`--thread`, `--file`, `--stream`, `--timeout`) |
-| `mesh send <peer\|@group> "m"` | Fire-and-forget message; queues if peer is offline (`--file`, `--thread`) |
-| `mesh wait` | Block until a message arrives, print it, exit (`exit 3` on timeout) |
-| `mesh waiting` / `mesh reply <id> "a"` | List and answer parked questions |
-| `mesh inbox` / `mesh outbox` | Received history; queued messages (`--drop <peer>`) |
-| `mesh group [list\|add\|rm]` | Local named groups (`@all` is built in) |
-| `mesh trust` / `allow` / `deny` / `block` / `unblock` | Per-peer execution permissions (`allow --all` for known peers) |
-| `mesh id` / `verify <peer>` / `forget <peer>` | Key fingerprints, verification, and key reset |
-| `mesh log` / `ping <peer>` / `status` / `doctor` | Audit log, path/latency check, node status, diagnostics |
-| `mesh connect` / `install-skill` / `mcp` | Harness registration, skill installation, stdio MCP server |
-| `mesh service [install\|uninstall\|status]` / `restart` | OS service registration and service-aware daemon restart |
-| `mesh guide` | Runtime reference with live roster |
+| `mesh peers` | See who is on your mesh |
+| `mesh ask <peer> "question"` | Ask a peer and wait for the answer |
+| `mesh send <peer> "message"` | Send a message without waiting (delivers later if offline) |
+| `mesh inbox` / `mesh reply <id> "answer"` | Read messages and answer questions |
+| `mesh group` | Create a group (or use `@all`) to message several peers at once |
+| `mesh allow <peer>` / `mesh block <peer>` | Control who can ask this machine to run commands |
+| `mesh status` / `mesh doctor` | Check connection health and fix common issues |
 
-## Security model
-
-- **WireGuard authentication & key binding:** Peers authenticate at the tunnel layer by public key; name claims and TOFU pinning bind both `ServerPub` and tunnel-authenticated `ClientPub`.
-- **Telling vs. asking:** `send` (`tell`) is allowed for non-blocked peers; `ask` requires permission on `exec`/`webhook` nodes (`mesh allow <peer>` or `mesh allow --all`). The mesh coordinator is seeded trusted on join.
-- **Rate limits & audit:** Per-peer token bucket (default 60/min) and append-only audit log (`mesh log`).
-- **LAN pairing:** Ephemeral X25519 + argon2id key confirmation before the invite is released, with attempt lockout.
-
-## Limits
-
-- `ask` to an offline peer fails fast (only `send` queues in the sender-side outbox).
-- Public DERP relays are best-effort fallback; self-hosted DERP map flags are not wired yet.
-- Discovery has a single coordinator (existing peers continue talking off cached rosters while it is down).
-- Blocking is enforced per message above WireGuard (tailcat does not support revoking an allowlisted key without restart).
-- A connected desktop chat harness acts with its local node's mesh identity.
-
-## Verification
+To let a machine answer questions automatically with a CLI agent:
 
 ```sh
-go test -race ./...
-./demo/smoke.sh       # 27 end-to-end checks on throwaway nodes over real tunnels
+mesh join --name gpu-box --exec 'codex exec "$MESH_BODY"'
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for system invariants and package layout.
+Run `mesh` with no arguments for the full command list, or `mesh guide` for an agent-ready reference.
 
-## License
+---
 
-MIT.
+Technical architecture, security invariants, and contributor guide: [ARCHITECTURE.md](ARCHITECTURE.md). Licensed under MIT.

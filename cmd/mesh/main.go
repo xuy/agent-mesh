@@ -13,44 +13,42 @@ import (
 	"strings"
 )
 
-const usage = `mesh -- a named mesh for agents, over an encrypted peer-to-peer link.
+const usage = `mesh -- let your AI agents talk to each other across machines.
 
-  mesh join [--name N]        join the mesh on this machine and start answering
-  mesh guide                  everything an agent needs to use the mesh (read this)
-  mesh peers                  who else is here
-  mesh ask <peer> <question>  ask a peer, wait for its answer
-  mesh group                  name a set of peers, then ask them all at once
-  mesh send <peer> <message>  tell a peer something, do not wait
-  mesh inbox                  what has been said to you
-  mesh outbox                 what is queued for peers that were not reachable
-  mesh outbox --drop <peer>   discard a queue that is never going to be wanted
-  mesh wait                   block until a peer says something (run in background)
-  mesh waiting                questions addressed to you, awaiting your answer
-  mesh reply <id> <answer>    answer one of them
-  mesh ping <peer>            is a peer reachable, and how
-  mesh id                     this node's fingerprint, to read out when joining
-  mesh trust                  what each peer is allowed to do here
-  mesh allow / deny <peer>    let a peer ask this node to work, or stop it
-  mesh block / unblock <peer> refuse a peer entirely
-  mesh verify / forget <peer> confirm a peer's fingerprint, or drop a rebuilt one
-  mesh log                    what peers have asked of you, refusals included
-  mesh status                 this node
-  mesh doctor                 what is wrong and what to run next
-  mesh version                which build this is
+Setup & adding machines:
 
-Setting up:
-
-  mesh invite --lan           add a machine on this network (8-char code)
-  mesh invite --qr            show a QR code for your phone to bridge to another box
-  mesh invite [--prompt|--copy|--ssh user@host]  add a machine anywhere
-  mesh approve [code]         approve a LAN machine knocking via "mesh join"
-  mesh connect                register the mesh with the agents installed here
-  mesh install-skill          write the join-mesh skill into local agent skill dirs
+  mesh join [--name N]        join (or start) your mesh on this machine
+  mesh join --qr              join by scanning a terminal QR code with your phone
+  mesh approve [code]         approve a machine knocking on your Wi-Fi
+  mesh invite --qr            show a QR code for your phone to copy an invite
+  mesh invite --lan           pair a machine on your Wi-Fi with an 8-char code
+  mesh invite [--prompt|--copy|--ssh user@host]  invite a remote machine
+  mesh connect                register the mesh with the AI apps installed here
   mesh service install        keep this node running across reboots and crashes
-  mesh up / down / restart    run, stop, or restart this node's daemon
-  mesh mcp                    serve the mesh as tools, for a harness that wants them
-  mesh hub                    run the control plane as its own process (rarely needed:
-                              the first node to join coordinates by default)
+
+Talking to peers:
+
+  mesh peers                  see who is on your mesh
+  mesh ask <peer> <question>  ask a peer and wait for an answer
+  mesh send <peer> <message>  send a message without waiting (queues if offline)
+  mesh group                  create a group, then ask or send to @group
+  mesh inbox / outbox         read received messages or queued deliveries
+  mesh wait                   block until a message arrives
+  mesh waiting                list questions waiting for your answer
+  mesh reply <id> <answer>    answer a waiting question
+  mesh guide                  full agent-ready reference with live roster
+
+Permissions & management:
+
+  mesh status / doctor        node health and diagnostics
+  mesh ping <peer>            check if a peer is reachable
+  mesh allow / deny <peer>    control who can ask this machine to run commands
+  mesh block / unblock <peer> refuse a peer entirely
+  mesh trust / id / log       permissions, fingerprint, and audit log
+  mesh verify / forget <peer> verify a peer's key or reset a rebuilt machine
+  mesh up / down / restart    start, stop, or restart the background daemon
+  mesh install-skill / mcp    install agent skills or run the stdio MCP server
+  mesh version                show build version
 
 Run "mesh <command> --help" for a command's options.`
 
