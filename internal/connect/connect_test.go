@@ -14,6 +14,7 @@ func sandbox(t *testing.T) string {
 	t.Setenv("HOME", h)
 	t.Setenv("USERPROFILE", h)
 	t.Setenv("APPDATA", filepath.Join(h, "AppData", "Roaming"))
+	t.Setenv("XDG_CONFIG_HOME", "")
 	return h
 }
 
@@ -188,8 +189,8 @@ func TestOtherHarnessesDoNotGetZedsField(t *testing.T) {
 }
 
 func TestZedManualSnippetUsesContextServersAndSource(t *testing.T) {
-	h := sandbox(t)
-	p := filepath.Join(h, ".config", "zed", "settings.json")
+	sandbox(t)
+	p := zedConfig()
 	os.MkdirAll(filepath.Dir(p), 0o755)
 	os.WriteFile(p, []byte("{\n  // comment\n}\n"), 0o600)
 
