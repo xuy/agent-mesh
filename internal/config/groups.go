@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -17,7 +18,7 @@ import (
 type Groups map[string][]string
 
 // GroupsPath is where a node keeps its groups.
-func GroupsPath(n string) string { return NodeDir(n) + "/groups.json" }
+func GroupsPath(n string) string { return filepath.Join(NodeDir(n), "groups.json") }
 
 // AllGroup is the group every peer belongs to, without anyone declaring it.
 const AllGroup = "all"
@@ -50,7 +51,12 @@ func GroupName(addr string) string { return strings.TrimPrefix(addr, "@") }
 func (g Groups) Members(addr string, everyone []string) ([]string, error) {
 	name := GroupName(addr)
 	if name == AllGroup {
-		return append([]string{}, everyone...), nil
+		if len(everyone) == 0 {
+			return nil, fmt.Errorf("no other peers are on the mesh right now")
+		}
+		out := append([]string{}, everyone...)
+		sort.Strings(out)
+		return out, nil
 	}
 	members, ok := g[name]
 	if !ok {
@@ -75,14 +81,31 @@ func (g Groups) Members(addr string, everyone []string) ([]string, error) {
 	return out, nil
 }
 
+// ValidateGroupName checks that a user-defined group name is valid and does not
+// collide with the built-in @all group.
+func ValidateGroupName(name string) error {
+	name = GroupName(name)
+	if name == "" {
+		return fmt.Errorf("group name cannot be empty")
+	}
+	if name == AllGroup {
+		return fmt.Errorf("%q is a built-in group and cannot be modified", AllGroup)
+	}
+	return ValidateNodeName(name)
+}
+
 // Add puts peers in a group, creating it if needed.
 func (g Groups) Add(name string, peers ...string) {
+	name = GroupName(name)
+	if name == "" || name == AllGroup {
+		return
+	}
 	has := map[string]bool{}
 	for _, p := range g[name] {
 		has[p] = true
 	}
 	for _, p := range peers {
-		if !has[p] {
+		if p != "" && !has[p] {
 			g[name] = append(g[name], p)
 			has[p] = true
 		}
@@ -93,6 +116,7 @@ func (g Groups) Add(name string, peers ...string) {
 // Remove takes peers out of a group, deleting the group if it empties. With no
 // peers named, the whole group goes.
 func (g Groups) Remove(name string, peers ...string) {
+	name = GroupName(name)
 	if len(peers) == 0 {
 		delete(g, name)
 		return

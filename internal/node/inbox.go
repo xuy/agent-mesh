@@ -2,7 +2,9 @@ package node
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,9 +15,6 @@ import (
 	"github.com/xuy/agent-mesh/internal/wire"
 )
 
-// appendInbox records an envelope in the node's append-only log. Everything the
-// node sends and receives lands here, so an agent that was not watching can
-// always catch up on what it missed.
 // maxLogBytes caps the append-only files a long-running node writes. A daemon
 // that runs for months should not quietly fill a disk, and the interesting
 // window is always recent; one previous file is kept so a restart does not lose
@@ -29,7 +28,25 @@ func rollIfLarge(path string) {
 	if err != nil || st.Size() < maxLogBytes {
 		return
 	}
-	os.Rename(path, path+".1")
+	_ = os.Rename(path, path+".1")
+}
+
+// forEachLine streams lines of arbitrary length from r without aborting the
+// entire file if a single line is oversized.
+func forEachLine(r io.Reader, maxLine int, fn func([]byte)) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 && len(line) <= maxLine {
+			line = bytes.TrimSpace(line)
+			if len(line) > 0 {
+				fn(line)
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 func (n *Node) appendInbox(e wire.Envelope) {
@@ -50,7 +67,9 @@ func (n *Node) appendInbox(e wire.Envelope) {
 	if err != nil {
 		return
 	}
-	f.Write(append(b, '\n'))
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		n.logf("inbox write: %v", err)
+	}
 }
 
 // Inbox returns the last n envelopes, oldest first. A limit of 0 means all.
@@ -64,18 +83,16 @@ func (n *Node) Inbox(limit int, incoming bool) []wire.Envelope {
 	defer f.Close()
 
 	var out []wire.Envelope
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	for sc.Scan() {
+	forEachLine(f, 8<<20, func(line []byte) {
 		var e wire.Envelope
-		if json.Unmarshal(sc.Bytes(), &e) != nil {
-			continue
+		if json.Unmarshal(line, &e) != nil {
+			return
 		}
 		if incoming && e.From == n.cfg.Name {
-			continue
+			return
 		}
 		out = append(out, e)
-	}
+	})
 	if limit > 0 && len(out) > limit {
 		out = out[len(out)-limit:]
 	}
@@ -89,6 +106,12 @@ func (n *Node) Inbox(limit int, incoming bool) []wire.Envelope {
 // agent that has to remember an id between turns to avoid losing messages is
 // an agent that will lose messages.
 func (n *Node) readCursor() string {
+	n.inboxMu.Lock()
+	defer n.inboxMu.Unlock()
+	return n.readCursorLocked()
+}
+
+func (n *Node) readCursorLocked() string {
 	b, err := os.ReadFile(config.CursorPath(n.cfg.Name))
 	if err != nil {
 		return ""
@@ -100,11 +123,12 @@ func (n *Node) setReadCursor(id string) {
 	if id == "" {
 		return
 	}
-	path := config.CursorPath(n.cfg.Name)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	n.inboxMu.Lock()
+	defer n.inboxMu.Unlock()
+	if cur := n.readCursorLocked(); cur != "" && id <= cur {
 		return
 	}
-	os.WriteFile(path, []byte(id+"\n"), 0o600)
+	_ = config.WriteAtomic(config.CursorPath(n.cfg.Name), []byte(id+"\n"), 0o600)
 }
 
 // Unread returns inbound messages the agent has not been shown yet.
@@ -151,11 +175,22 @@ type auditEntry struct {
 	Body    string    `json:"body,omitempty"`
 }
 
-func (n *Node) audit(e wire.Envelope, outcome, reason string) {
-	body := e.Body
-	if len(body) > 400 {
-		body = body[:400] + "..."
+func truncateRunes(s string, max int) string {
+	if len(s) <= max {
+		return s
 	}
+	n := 0
+	for i := range s {
+		if n == max {
+			return s[:i] + "..."
+		}
+		n++
+	}
+	return s
+}
+
+func (n *Node) audit(e wire.Envelope, outcome, reason string) {
+	body := truncateRunes(e.Body, 400)
 	rec := auditEntry{
 		TS: time.Now().UTC(), From: e.From, Kind: string(e.Kind),
 		ID: e.ID, Outcome: outcome, Reason: reason, Body: body,
@@ -173,7 +208,9 @@ func (n *Node) audit(e wire.Envelope, outcome, reason string) {
 	}
 	defer f.Close()
 	if b, err := json.Marshal(rec); err == nil {
-		f.Write(append(b, '\n'))
+		if _, err := f.Write(append(b, '\n')); err != nil {
+			n.logf("audit write: %v", err)
+		}
 	}
 }
 
@@ -187,14 +224,12 @@ func (n *Node) Audit(limit int) []auditEntry {
 	}
 	defer f.Close()
 	var out []auditEntry
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	for sc.Scan() {
+	forEachLine(f, 8<<20, func(line []byte) {
 		var e auditEntry
-		if json.Unmarshal(sc.Bytes(), &e) == nil {
+		if json.Unmarshal(line, &e) == nil {
 			out = append(out, e)
 		}
-	}
+	})
 	if limit > 0 && len(out) > limit {
 		out = out[len(out)-limit:]
 	}

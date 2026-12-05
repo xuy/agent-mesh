@@ -29,12 +29,12 @@ func nodeFor(t *testing.T, name string) (ident.Info, netip.Addr, *ident.Identity
 	return info, ident.Addr(id.Client.Public()), id
 }
 
-func discard() func(Resp) { return func(Resp) {} }
+func discard() func() { return func() {} }
 
 func TestRegisterClaimsAName(t *testing.T) {
 	h := testHub(t)
 	info, addr, _ := nodeFor(t, "master")
-	if _, err := h.register(info, addr, discard()); err != nil {
+	if _, err := h.register(info, addr, false, discard(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := h.roster(); len(got) != 1 || got[0].Name != "master" {
@@ -47,16 +47,41 @@ func TestRegisterClaimsAName(t *testing.T) {
 func TestAnotherIdentityCannotStealAName(t *testing.T) {
 	h := testHub(t)
 	first, addr1, _ := nodeFor(t, "master")
-	if _, err := h.register(first, addr1, discard()); err != nil {
+	if _, err := h.register(first, addr1, false, discard(), nil); err != nil {
 		t.Fatal(err)
 	}
 	impostor, addr2, _ := nodeFor(t, "master")
-	_, err := h.register(impostor, addr2, discard())
+	_, err := h.register(impostor, addr2, false, discard(), nil)
 	if err == nil {
 		t.Fatal("a different identity was allowed to claim a taken name")
 	}
 	if !strings.Contains(err.Error(), "already") {
 		t.Fatalf("unhelpful rejection: %v", err)
+	}
+}
+
+// Even if an attacker copies the victim's public ServerPub from the roster,
+// they cannot hijack the name because ClientPub is bound too and proven by
+// the tunnel.
+func TestServerPubCopyCannotHijackNameOrSpoofCoordinator(t *testing.T) {
+	h := testHub(t)
+	victim, addr1, _ := nodeFor(t, "coord")
+	if _, err := h.register(victim, addr1, false, discard(), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt 1: same name + copied ServerPub, attacker's ClientPub.
+	hijack, addr2, _ := nodeFor(t, "coord")
+	hijack.ServerPub = victim.ServerPub
+	if _, err := h.register(hijack, addr2, false, discard(), nil); err == nil {
+		t.Fatal("attacker hijacked name by replaying victim's public ServerPub")
+	}
+
+	// Attempt 2: fresh name + copied ServerPub (coordinator auto-trust escalation).
+	spoof, addr3, _ := nodeFor(t, "helper")
+	spoof.ServerPub = victim.ServerPub
+	if _, err := h.register(spoof, addr3, false, discard(), nil); err == nil {
+		t.Fatal("attacker registered a fresh name with another node's ServerPub")
 	}
 }
 
@@ -67,11 +92,11 @@ func TestAnotherIdentityCannotStealAName(t *testing.T) {
 func TestSameIdentityReclaimsItsNameAfterAGhostSession(t *testing.T) {
 	h := testHub(t)
 	info, addr, _ := nodeFor(t, "opencode")
-	if _, err := h.register(info, addr, discard()); err != nil {
+	if _, err := h.register(info, addr, false, discard(), nil); err != nil {
 		t.Fatal(err)
 	}
 	info.Blob = "tcoBLOB-after-restart" // a restart changes the address
-	if _, err := h.register(info, addr, discard()); err != nil {
+	if _, err := h.register(info, addr, false, discard(), nil); err != nil {
 		t.Fatalf("a restarted node could not reclaim its own name: %v", err)
 	}
 	got := h.roster()
@@ -89,8 +114,12 @@ func TestRegistrationMustMatchTheConnectionItArrivedOn(t *testing.T) {
 	h := testHub(t)
 	info, _, _ := nodeFor(t, "master")
 	_, other, _ := nodeFor(t, "someone-else")
-	if _, err := h.register(info, other, discard()); err == nil {
+	if _, err := h.register(info, other, false, discard(), nil); err == nil {
 		t.Fatal("accepted a registration claiming a key the caller does not hold")
+	}
+	// An invalid/unparsed remote addr must also be refused for remote callers.
+	if _, err := h.register(info, netip.Addr{}, false, discard(), nil); err == nil {
+		t.Fatal("accepted a remote registration with an invalid remote address")
 	}
 }
 
@@ -98,8 +127,14 @@ func TestIncompleteRegistrationRejected(t *testing.T) {
 	h := testHub(t)
 	info, addr, _ := nodeFor(t, "master")
 	info.Blob = ""
-	if _, err := h.register(info, addr, discard()); err == nil {
+	if _, err := h.register(info, addr, false, discard(), nil); err == nil {
 		t.Fatal("accepted a node with no address")
+	}
+	for _, bad := range []string{"", "../evil", "--all", "a/b"} {
+		binfo, baddr, _ := nodeFor(t, bad)
+		if _, err := h.register(binfo, baddr, false, discard(), nil); err == nil {
+			t.Errorf("accepted invalid node name %q", bad)
+		}
 	}
 }
 
@@ -109,14 +144,16 @@ func TestClaimsSurviveAHubRestart(t *testing.T) {
 
 	h1 := New(config.Mesh{Name: "test", Join: "k"}, func(string, ...any) {})
 	info, addr, _ := nodeFor(t, "master")
-	if _, err := h1.register(info, addr, discard()); err != nil {
+	if _, err := h1.register(info, addr, false, discard(), nil); err != nil {
 		t.Fatal(err)
 	}
 
 	h2 := New(config.Mesh{Name: "test", Join: "k"}, func(string, ...any) {})
-	h2.loadClaims()
+	if err := h2.LoadClaims(); err != nil {
+		t.Fatal(err)
+	}
 	impostor, addr2, _ := nodeFor(t, "master")
-	if _, err := h2.register(impostor, addr2, discard()); err == nil {
+	if _, err := h2.register(impostor, addr2, false, discard(), nil); err == nil {
 		t.Fatal("a name claim did not survive a hub restart, so names are stealable across one")
 	}
 }

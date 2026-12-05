@@ -204,3 +204,45 @@ func TestDrop(t *testing.T) {
 		t.Fatalf("drop unknown peer: %d, %v", n, err)
 	}
 }
+
+func TestFlushDoesNotBlockOtherPeers(t *testing.T) {
+	s := open(t, 0)
+	if err := s.Add("slow", env("s1"), ReasonOffline); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = s.Flush("slow", func(e wire.Envelope) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	// While "slow" is blocked in network delivery, another peer must not block.
+	if err := s.Add("fast", env("f1"), ReasonOffline); err != nil {
+		t.Fatalf("Add for another peer failed during Flush: %v", err)
+	}
+	close(release)
+	<-done
+}
+
+func TestFlushDropsEntryOnErrDrop(t *testing.T) {
+	s := open(t, 0)
+	_ = s.Add("peer", env("bad"), ReasonOffline)
+	_ = s.Add("peer", env("good"), ReasonOffline)
+	var delivered []string
+	n, err := s.Flush("peer", func(e wire.Envelope) error {
+		if e.ID == "bad" {
+			return ErrDrop
+		}
+		delivered = append(delivered, e.ID)
+		return nil
+	})
+	if err != nil || n != 1 || len(delivered) != 1 || delivered[0] != "good" {
+		t.Fatalf("expected bad dropped and good delivered, got n=%d err=%v delivered=%v", n, err, delivered)
+	}
+}

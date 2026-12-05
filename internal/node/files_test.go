@@ -192,4 +192,46 @@ func TestOverlongTransferIsCutOff(t *testing.T) {
 	if !strings.Contains(err.Error(), "more data than it announced") {
 		t.Fatalf("wrong reason: %v", err)
 	}
+	// Partial directory must be removed on failure so failed transfers do not leak disk.
+	if _, serr := os.Stat(filepath.Join(config.FilesDir("me"), "m4")); !os.IsNotExist(serr) {
+		t.Error("partial attachment directory was not cleaned up after failed transfer")
+	}
+}
+
+func TestReceiveFilesRejectsPathTraversalMsgID(t *testing.T) {
+	t.Setenv("MESH_HOME", t.TempDir())
+	n := New(config.Node{Name: "me"}, config.Mesh{Name: "t"}, ident.New(), nil)
+	a, b := netPipe(t)
+	_ = b
+	for _, badID := range []string{"", "..", "../node.json", "../../.ssh", "a/b", "id;sh"} {
+		if _, err := n.receiveFiles(wire.NewConn(a), badID, []wire.File{{Name: "x.txt", Size: 1}}); err == nil {
+			t.Errorf("accepted unsafe msgID %q", badID)
+		}
+	}
+}
+
+func TestReceiveFilesRejectsDuplicateLastBypassAndTruncation(t *testing.T) {
+	t.Setenv("MESH_HOME", t.TempDir())
+	n := New(config.Node{Name: "me"}, config.Mesh{Name: "t"}, ident.New(), nil)
+
+	// Duplicate Last:true on index 0 must not mark file 1 complete.
+	c1, s1 := netPipe(t)
+	go func() {
+		w := wire.NewConn(c1)
+		_ = w.Send(wire.Envelope{Corr: "m5", Kind: wire.KindFile, Index: 0, Chunk: []byte("a"), Last: true})
+		_ = w.Send(wire.Envelope{Corr: "m5", Kind: wire.KindFile, Index: 0, Last: true})
+	}()
+	if _, err := n.receiveFiles(wire.NewConn(s1), "m5", []wire.File{{Name: "a.txt", Size: 1}, {Name: "b.txt", Size: 1}}); err == nil {
+		t.Fatal("duplicate Last frame bypassed second file verification")
+	}
+
+	// Truncated file with empty Sum must still fail size check.
+	c2, s2 := netPipe(t)
+	go func() {
+		w := wire.NewConn(c2)
+		_ = w.Send(wire.Envelope{Corr: "m6", Kind: wire.KindFile, Index: 0, Chunk: []byte("hi"), Last: true})
+	}()
+	if _, err := n.receiveFiles(wire.NewConn(s2), "m6", []wire.File{{Name: "a.txt", Size: 10}}); err == nil {
+		t.Fatal("truncated attachment with empty Sum was accepted")
+	}
 }

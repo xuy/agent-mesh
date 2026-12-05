@@ -7,14 +7,24 @@
 package wire
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 )
+
+// MaxFrameBytes bounds a single newline-delimited JSON frame on any mesh or
+// control connection. File chunks are 256 KiB (~350 KiB base64 JSON), so 2 MiB
+// leaves ample headroom while preventing unbounded memory allocation from a
+// malicious or malfunctioning peer.
+const MaxFrameBytes = 2 << 20
 
 // Version is the envelope version. Receivers ignore unknown fields, so the
 // format can grow without a version bump; this exists to reject a future
@@ -124,16 +134,72 @@ func NewID() string {
 	return fmt.Sprintf("%011x%s", time.Now().UnixMilli(), hex.EncodeToString(b[:]))
 }
 
+// ValidID reports whether id is a safe, bounded message identifier.
+// Message IDs are used in attachment directory names and shell reply prompts,
+// so anything containing path separators, "..", whitespace, or shell
+// metacharacters is rejected at ingress.
+func ValidID(id string) bool {
+	if id == "" || len(id) > 64 || id[0] == '.' || strings.Contains(id, "..") {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// ReadJSONLine reads one newline-delimited JSON object from r, rejecting any
+// frame larger than maxBytes without buffering unbounded input.
+func ReadJSONLine(r *bufio.Reader, maxBytes int, dst any) error {
+	for {
+		line, err := readBoundedLine(r, maxBytes)
+		if err != nil {
+			return err
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		return json.Unmarshal(line, dst)
+	}
+}
+
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxBytes {
+			return nil, fmt.Errorf("frame exceeds %d-byte limit", maxBytes)
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return buf, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) && len(buf) > 0 {
+			return buf, nil
+		}
+		return nil, err
+	}
+}
+
 // Conn is a framed mesh connection.
 type Conn struct {
 	c   net.Conn
 	enc *json.Encoder
-	dec *json.Decoder
+	r   *bufio.Reader
 }
 
 // NewConn wraps c in the mesh framing.
 func NewConn(c net.Conn) *Conn {
-	return &Conn{c: c, enc: json.NewEncoder(c), dec: json.NewDecoder(c)}
+	return &Conn{c: c, enc: json.NewEncoder(c), r: bufio.NewReaderSize(c, 32*1024)}
 }
 
 // Send writes one envelope.
@@ -150,7 +216,7 @@ func (c *Conn) Send(e Envelope) error {
 // Recv reads one envelope. It returns io.EOF when the peer has finished.
 func (c *Conn) Recv() (Envelope, error) {
 	var e Envelope
-	if err := c.dec.Decode(&e); err != nil {
+	if err := ReadJSONLine(c.r, MaxFrameBytes, &e); err != nil {
 		return e, err
 	}
 	if e.V != 0 && e.V != Version {
@@ -170,4 +236,6 @@ func (c *Conn) RemoteAddr() net.Addr { return c.c.RemoteAddr() }
 func (c *Conn) SetDeadline(t time.Time) error { return c.c.SetDeadline(t) }
 
 // IsEOF reports whether err means the peer closed cleanly.
-func IsEOF(err error) bool { return err == io.EOF || err == io.ErrUnexpectedEOF }
+func IsEOF(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}

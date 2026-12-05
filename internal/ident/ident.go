@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"time"
 
+	"github.com/xuy/agent-mesh/internal/config"
 	"tailscale.com/types/key"
 )
 
@@ -53,10 +53,7 @@ func (id *Identity) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(path, append(b, '\n'), 0o600)
+	return config.WriteAtomic(path, append(b, '\n'), 0o600)
 }
 
 // Load reads an identity previously written by Save.
@@ -75,6 +72,12 @@ func Load(path string) (*Identity, error) {
 	}
 	if err := id.Client.UnmarshalText([]byte(f.Client)); err != nil {
 		return nil, fmt.Errorf("%s: client key: %w", path, err)
+	}
+	if id.Server.IsZero() || id.Client.IsZero() {
+		return nil, fmt.Errorf("%s: identity contains a zero key", path)
+	}
+	if id.Server.Public() == id.Client.Public() {
+		return nil, fmt.Errorf("%s: server and client keys must differ", path)
 	}
 	return id, nil
 }

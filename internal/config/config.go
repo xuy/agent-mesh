@@ -42,6 +42,47 @@ func CursorPath(n string) string   { return filepath.Join(NodeDir(n), "read-curs
 func FilesDir(n string) string     { return filepath.Join(NodeDir(n), "files") }
 func PIDPath(n string) string      { return filepath.Join(NodeDir(n), "daemon.pid") }
 
+// ValidateNodeName rejects names that could escape NodeDir, break service
+// definitions, or collide with CLI flags and Windows device names.
+func ValidateNodeName(name string) error {
+	if name == "" {
+		return fmt.Errorf("node name cannot be empty")
+	}
+	if len(name) > 64 {
+		return fmt.Errorf("node name %q is too long (max 64 characters)", name)
+	}
+	if strings.Contains(name, "..") {
+		return fmt.Errorf("invalid node name %q: cannot contain '..'", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		alnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !alnum {
+				return fmt.Errorf("invalid node name %q: must start with a letter or digit", name)
+			}
+			continue
+		}
+		if !alnum && c != '-' && c != '_' && c != '.' {
+			return fmt.Errorf("invalid node name %q: only letters, digits, '.', '_' and '-' are allowed", name)
+		}
+	}
+	if strings.HasSuffix(name, ".") {
+		return fmt.Errorf("invalid node name %q: cannot end with '.'", name)
+	}
+	base := strings.ToUpper(name)
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch base {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return fmt.Errorf("invalid node name %q: reserved name", name)
+	}
+	return nil
+}
+
 // SockPath is the node daemon's local control socket: how the CLI reaches the
 // running daemon without paying a tunnel setup of its own.
 //
@@ -59,7 +100,7 @@ func SockPath(n string) string {
 // `mesh hub` or `mesh join`, so a second agent on the same machine joins with
 // nothing but a name.
 type Mesh struct {
-	Name string `json:"name"`           // the mesh's name, e.g. "noah"
+	Name string `json:"name"`           // the mesh's name, e.g. "home"
 	Hub  string `json:"hub"`            // the hub's tailcat ConnBlob
 	Join string `json:"join"`           // shared secret authorizing registration
 	Note string `json:"note,omitempty"` // free text shown to joining agents
@@ -215,25 +256,15 @@ func Current() string {
 
 // SetCurrent records the default node name.
 func SetCurrent(name string) error {
-	if err := os.MkdirAll(Home(), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(CurrentPath(), []byte(name+"\n"), 0o600)
+	return WriteAtomic(CurrentPath(), []byte(name+"\n"), 0o600)
 }
 
 func writeJSON(path string, v any, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), mode); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return WriteAtomic(path, append(b, '\n'), mode)
 }
 
 // WriteJSON writes v to path atomically with owner-only permissions.

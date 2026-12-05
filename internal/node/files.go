@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/xuy/agent-mesh/internal/config"
 	"github.com/xuy/agent-mesh/internal/wire"
@@ -18,8 +20,12 @@ import (
 // waiting on megabytes.
 const chunkSize = 256 * 1024
 
-// MaxFileSize caps an attachment. A mesh peer can make this node write to disk,
-// so the limit exists whether or not anyone would ever hit it.
+// fileChunkTimeout bounds how long a peer may stall between attachment frames.
+const fileChunkTimeout = 2 * time.Minute
+
+// MaxFileSize caps an attachment (and the combined total of attachments on one
+// message). A mesh peer can make this node write to disk, so the limit exists
+// whether or not anyone would ever hit it.
 const MaxFileSize = 100 << 20
 
 // MaxFiles caps how many attachments one message may announce. Without it a
@@ -34,6 +40,7 @@ func describeFiles(paths []string) ([]wire.File, error) {
 		return nil, fmt.Errorf("cannot attach %d files; the limit is %d", len(paths), MaxFiles)
 	}
 	var out []wire.File
+	var total int64
 	for _, p := range paths {
 		st, err := os.Stat(p)
 		if err != nil {
@@ -44,6 +51,10 @@ func describeFiles(paths []string) ([]wire.File, error) {
 		}
 		if st.Size() > MaxFileSize {
 			return nil, fmt.Errorf("cannot attach %s: %d bytes is over the %d byte limit", p, st.Size(), MaxFileSize)
+		}
+		total += st.Size()
+		if total > MaxFileSize {
+			return nil, fmt.Errorf("attachments total %d bytes, over the %d byte limit", total, MaxFileSize)
 		}
 		sum, err := sumFile(p)
 		if err != nil {
@@ -110,9 +121,11 @@ func sendFiles(wc *wire.Conn, from, to, corr string, files []wire.File) error {
 // fills in where each landed.
 //
 // A message and its attachments are one unit: if a transfer is cut short the
-// message is refused rather than delivered with a half file, because an agent
-// handed a truncated log will reason about it as though it were whole.
+// message is refused and partial files are deleted rather than left behind.
 func (n *Node) receiveFiles(wc *wire.Conn, msgID string, files []wire.File) ([]wire.File, error) {
+	if !wire.ValidID(msgID) {
+		return nil, fmt.Errorf("invalid message id for attachments")
+	}
 	if len(files) > MaxFiles {
 		return nil, fmt.Errorf("%d attachments announced; this node accepts at most %d", len(files), MaxFiles)
 	}
@@ -127,41 +140,49 @@ func (n *Node) receiveFiles(wc *wire.Conn, msgID string, files []wire.File) ([]w
 		return nil, fmt.Errorf("attachments total %d bytes, over the %d byte limit", announced, MaxFileSize)
 	}
 
-	dir := filepath.Join(config.FilesDir(n.cfg.Name), msgID)
+	baseDir := config.FilesDir(n.cfg.Name)
+	dir := filepath.Join(baseDir, msgID)
+	rel, err := filepath.Rel(baseDir, dir)
+	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return nil, fmt.Errorf("invalid attachment directory")
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+
 	out := make([]wire.File, len(files))
 	copy(out, files)
 
-	open := map[int]*os.File{}
-	sums := map[int]interface{ Write([]byte) (int, error) }{}
-	hashers := map[int]interface {
-		Sum([]byte) []byte
-		Write([]byte) (int, error)
-	}{}
+	open := make(map[int]*os.File, len(files))
+	hashers := make(map[int]hash.Hash, len(files))
+	ok := false
 	defer func() {
 		for _, f := range open {
 			f.Close()
 		}
+		if !ok {
+			os.RemoveAll(dir)
+		}
 	}()
 
+	usedNames := map[string]int{}
 	for i, f := range files {
-		path := filepath.Join(dir, safeName(f.Name))
-		dst, err := os.Create(path)
+		name := uniqueSafeName(f.Name, usedNames)
+		path := filepath.Join(dir, name)
+		dst, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return nil, err
 		}
 		open[i] = dst
-		h := sha256.New()
-		hashers[i] = h
-		sums[i] = h
+		hashers[i] = sha256.New()
 		out[i].Path = path
 	}
 
 	written := make([]int64, len(files))
+	done := make([]bool, len(files))
 	remaining := len(files)
 	for remaining > 0 {
+		_ = wc.SetDeadline(time.Now().Add(fileChunkTimeout))
 		e, err := wc.Recv()
 		if err != nil {
 			return nil, fmt.Errorf("attachment transfer stopped early: %w", err)
@@ -169,8 +190,14 @@ func (n *Node) receiveFiles(wc *wire.Conn, msgID string, files []wire.File) ([]w
 		if e.Kind != wire.KindFile {
 			return nil, fmt.Errorf("expected an attachment, got a %s frame", e.Kind)
 		}
+		if e.Corr != "" && e.Corr != msgID {
+			return nil, fmt.Errorf("attachment frame belongs to a different message")
+		}
 		if e.Index < 0 || e.Index >= len(files) {
 			return nil, fmt.Errorf("attachment frame refers to file %d, which was not announced", e.Index)
+		}
+		if done[e.Index] {
+			return nil, fmt.Errorf("attachment %s received data after completion", files[e.Index].Name)
 		}
 		if len(e.Chunk) > 0 {
 			written[e.Index] += int64(len(e.Chunk))
@@ -185,18 +212,41 @@ func (n *Node) receiveFiles(wc *wire.Conn, msgID string, files []wire.File) ([]w
 			hashers[e.Index].Write(e.Chunk)
 		}
 		if e.Last {
+			done[e.Index] = true
 			remaining--
+			if written[e.Index] != files[e.Index].Size {
+				return nil, fmt.Errorf("%s arrived truncated (%d of %d bytes)", files[e.Index].Name, written[e.Index], files[e.Index].Size)
+			}
 			got := hex.EncodeToString(hashers[e.Index].Sum(nil))
 			if files[e.Index].Sum != "" && got != files[e.Index].Sum {
 				return nil, fmt.Errorf("%s arrived corrupted or truncated", files[e.Index].Name)
 			}
+			if err := open[e.Index].Close(); err != nil {
+				delete(open, e.Index)
+				return nil, err
+			}
+			delete(open, e.Index)
 		}
 	}
+	ok = true
 	return out, nil
 }
 
+func uniqueSafeName(raw string, used map[string]int) string {
+	base := safeName(raw)
+	key := strings.ToLower(base)
+	n := used[key]
+	used[key] = n + 1
+	if n == 0 {
+		return base
+	}
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	return fmt.Sprintf("%s_%d%s", stem, n+1, ext)
+}
+
 // safeName strips anything that would let an attachment name escape the
-// directory it is being written into. A peer chooses this string.
+// directory it is being written into or collide with Windows device names.
 func safeName(name string) string {
 	name = filepath.Base(filepath.FromSlash(name))
 	name = strings.TrimLeft(name, ".")
@@ -210,11 +260,25 @@ func safeName(name string) string {
 			return '_'
 		}
 	}, name)
+	name = strings.TrimRight(name, ". ")
 	if name == "" {
 		return "attachment"
 	}
+	upper := strings.ToUpper(name)
+	if dot := strings.IndexByte(upper, '.'); dot >= 0 {
+		upper = upper[:dot]
+	}
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		name = "_" + name
+	}
 	if len(name) > 120 {
-		name = name[:120]
+		name = strings.TrimRight(name[:120], ". ")
+	}
+	if name == "" {
+		return "attachment"
 	}
 	return name
 }

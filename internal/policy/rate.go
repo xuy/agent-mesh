@@ -56,7 +56,9 @@ func (r *rateKeeper) allow(name string, now time.Time) (bool, time.Duration) {
 		b = &limiter{tokens: burst, last: now}
 		r.buckets[name] = b
 	}
-	b.tokens += now.Sub(b.last).Minutes() * r.perMinute
+	if elapsed := now.Sub(b.last); elapsed > 0 {
+		b.tokens += elapsed.Minutes() * r.perMinute
+	}
 	b.last = now
 	if b.tokens > burst {
 		b.tokens = burst
@@ -70,7 +72,16 @@ func (r *rateKeeper) allow(name string, now time.Time) (bool, time.Duration) {
 	return true, 0
 }
 
+func (r *rateKeeper) forget(name string) {
+	r.mu.Lock()
+	delete(r.buckets, name)
+	r.mu.Unlock()
+}
+
 func rateReason(wait time.Duration) string {
-	return fmt.Sprintf("you are sending faster than this node accepts; wait %s and try again",
-		wait.Round(time.Second))
+	d := wait.Round(time.Second)
+	if d < time.Second {
+		d = time.Second
+	}
+	return fmt.Sprintf("you are sending faster than this node accepts; wait %s and try again", d)
 }

@@ -18,7 +18,21 @@ func defaultHome() string {
 	return filepath.Join(d, "AppData", "Local", "agent-mesh")
 }
 
-// socketDir keeps the control socket beside the rest of the node's state on
-// Windows, where the Unix path-length limit does not apply and the user's
-// AppData directory already carries a user-only ACL.
-func socketDir() string { return defaultHome() }
+// socketDir keeps the control socket under Home() when short enough (so
+// MESH_HOME isolates tests and parallel instances), falling back to a short
+// temp subdirectory when Home() would exceed Windows's 108-byte AF_UNIX
+// sun_path limit.
+func socketDir() string {
+	h := Home()
+	// Leave room for "\mesh-xxxxxxxx-<name>.sock" (~40-80 bytes).
+	if len(h) <= 45 {
+		return h
+	}
+	return filepath.Join(os.TempDir(), "agent-mesh")
+}
+
+// EnsureSocketDir creates socketDir if needed.
+func EnsureSocketDir() (string, error) {
+	dir := socketDir()
+	return dir, os.MkdirAll(dir, 0o700)
+}

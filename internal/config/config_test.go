@@ -6,7 +6,7 @@ import (
 )
 
 func TestInviteCarriesWhatJoiningNeeds(t *testing.T) {
-	want := Mesh{Name: "noah", Hub: "tcoSOMEBLOB", Join: NewJoinKey(), Note: "one Mac for now"}
+	want := Mesh{Name: "home", Hub: "tcoSOMEBLOB", Join: NewJoinKey(), Note: "one Mac for now"}
 	got, err := ParseInvite(want.Invite())
 	if err != nil {
 		t.Fatal(err)
@@ -26,7 +26,7 @@ func TestInviteCarriesWhatJoiningNeeds(t *testing.T) {
 // growing it back.
 func TestInviteStaysShortEnoughToCarry(t *testing.T) {
 	m := Mesh{
-		Name: "erics-macbook-pro",
+		Name: "alice-macbook-pro",
 		// A real address, region-shortened, is about 100 characters.
 		Hub:  "tco" + strings.Repeat("x", 97),
 		Join: NewJoinKey(),
@@ -38,7 +38,7 @@ func TestInviteStaysShortEnoughToCarry(t *testing.T) {
 }
 
 func TestInviteSurvivesSurroundingWhitespace(t *testing.T) {
-	m := Mesh{Name: "noah", Hub: "tcoADDR", Join: "k1"}
+	m := Mesh{Name: "home", Hub: "tcoADDR", Join: "k1"}
 	got, err := ParseInvite("  " + m.Invite() + "\n")
 	if err != nil {
 		t.Fatal(err)
@@ -52,10 +52,10 @@ func TestSanitizeMeshName(t *testing.T) {
 	// The name travels in a dot-separated invite, so it cannot contain a dot,
 	// and it should survive a hostname with capitals or punctuation.
 	for in, want := range map[string]string{
-		"Eric's MacBook Pro": "eric-s-macbook-pro",
-		"noah.local":         "noah-local",
-		"":                   "mesh",
-		"---":                "mesh",
+		"Alice's MacBook Pro": "alice-s-macbook-pro",
+		"home.local":          "home-local",
+		"":                    "mesh",
+		"---":                 "mesh",
 	} {
 		if got := SanitizeMeshName(in); got != want {
 			t.Errorf("SanitizeMeshName(%q) = %q, want %q", in, got, want)
@@ -72,7 +72,7 @@ func TestSanitizeMeshName(t *testing.T) {
 // on the far machine sharing that name would believe it coordinates the mesh
 // and would publish its own address as the one everyone should join.
 func TestInviteDoesNotCarryTheCoordinator(t *testing.T) {
-	m := Mesh{Name: "noah", Hub: "tcoBLOB", Join: "k", Coordinator: "master"}
+	m := Mesh{Name: "home", Hub: "tcoBLOB", Join: "k", Coordinator: "master"}
 	got, err := ParseInvite(m.Invite())
 	if err != nil {
 		t.Fatal(err)
@@ -83,9 +83,22 @@ func TestInviteDoesNotCarryTheCoordinator(t *testing.T) {
 }
 
 func TestParseInviteRejectsJunk(t *testing.T) {
-	for _, s := range []string{"", "hello", "am1.", "am1.noah", "am1.noah.tcoADDR", "am1.noah.notanaddress.key"} {
+	for _, s := range []string{"", "hello", "am1.", "am1.home", "am1.home.tcoADDR", "am1.home.notanaddress.key"} {
 		if _, err := ParseInvite(s); err == nil {
 			t.Errorf("accepted %q as an invite", s)
+		}
+	}
+}
+
+func TestValidateNodeName(t *testing.T) {
+	for _, good := range []string{"a", "builder", "win-01", "mac_mini.1", "A9"} {
+		if err := ValidateNodeName(good); err != nil {
+			t.Errorf("rejected valid node name %q: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"", "-flag", "--all", "../evil", "a/b", `a\b`, "a..b", "foo.", "CON", "nul.txt", "a b"} {
+		if err := ValidateNodeName(bad); err == nil {
+			t.Errorf("accepted invalid node name %q", bad)
 		}
 	}
 }

@@ -13,22 +13,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/xuy/agent-mesh/internal/config"
 )
 
 // Peer is what this node has decided about another one.
 type Peer struct {
 	Name string `json:"name"`
 
-	// Key is the peer's server public key as first seen. A different key
-	// arriving under the same name is refused: it is either an impersonation
-	// attempt or a peer that was rebuilt, and the two are indistinguishable
-	// from here, so a person has to say which.
-	Key string `json:"key"`
+	// Key is the peer's server public key as first seen (what `mesh id` prints).
+	// ClientKey is the peer's client public key, proven by the WireGuard tunnel.
+	// A change in either under the same name is refused: it is either an
+	// impersonation attempt or a peer that was rebuilt, and the two are
+	// indistinguishable from here, so a person has to say which.
+	Key       string `json:"key"`
+	ClientKey string `json:"client_key,omitempty"`
 
 	// Verified records that a human compared fingerprints out of band. Nothing
 	// enforces it; it is there so `mesh peers` can show which peers are
@@ -50,6 +53,10 @@ type Peer struct {
 // Decision is the outcome of checking an inbound message.
 type Decision struct {
 	Allowed bool
+	// RateLimited is true when the message was refused only because the peer
+	// exceeded its message rate, so callers can avoid amplifying floods into
+	// audit logs.
+	RateLimited bool
 	// Reason is shown to the peer when it is refused, so it can act rather
 	// than guess. It names the command that would grant what was refused.
 	Reason string
@@ -101,58 +108,83 @@ func (s *Store) saveLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return err
-	}
 	b, err := json.MarshalIndent(s.peers, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
+	return config.WriteAtomic(s.path, append(b, '\n'), 0o600)
 }
 
-// Check decides whether to accept a message from a peer.
-//
-// It also performs trust-on-first-use: a peer seen for the first time is
-// recorded with the key it presented. That is not a substitute for
-// verification, but it does mean a takeover has to happen before the peer is
-// ever seen rather than at any later moment.
+// lastSeenSaveInterval throttles disk rewrites for LastSeen updates so normal
+// traffic or floods do not rewrite peers.json on every message.
+const lastSeenSaveInterval = time.Minute
+
+// Check decides whether to accept a message from a peer, pinning its key on
+// first contact.
 func (s *Store) Check(name, key string, isAsk bool) Decision {
+	return s.CheckKeys(name, key, "", isAsk)
+}
+
+// CheckKeys decides whether to accept a message from a peer, pinning and
+// verifying both its server key (for fingerprints) and its tunnel-authenticated
+// client key.
+func (s *Store) CheckKeys(name, key, clientKey string, isAsk bool) Decision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now().UTC()
 	p, known := s.peers[name]
+	dirty := false
 	if !known {
 		p = &Peer{
-			Name: name, Key: key, MayAsk: s.DefaultMayAsk,
-			FirstSeen: time.Now().UTC(),
+			Name: name, Key: key, ClientKey: clientKey, MayAsk: s.DefaultMayAsk,
+			FirstSeen: now,
 		}
 		s.peers[name] = p
+		dirty = true
 	}
-	p.LastSeen = time.Now().UTC()
-	defer s.saveLocked()
 
 	if p.Blocked {
 		return Decision{Reason: "you are blocked by this node"}
 	}
-	if key != "" && p.Key != "" && key != p.Key {
+	if (key != "" && p.Key != "" && key != p.Key) || (clientKey != "" && p.ClientKey != "" && clientKey != p.ClientKey) {
 		// The name is the same and the key is not. Refuse and keep the old
 		// key: accepting silently is how a name gets stolen.
 		return Decision{Reason: fmt.Sprintf(
 			"your key does not match the one this node pinned for %q. If that node was rebuilt, "+
 				"its operator must run `mesh forget %s` to accept the new key", name, name)}
 	}
+	// If the peer was pre-authorized before its first message (e.g. via
+	// `mesh allow <peer>`), or upgraded from a legacy entry without ClientKey,
+	// pin the missing key half now rather than leaving TOFU disabled.
+	if key != "" && p.Key == "" {
+		p.Key = key
+		dirty = true
+	}
+	if clientKey != "" && p.ClientKey == "" {
+		p.ClientKey = clientKey
+		dirty = true
+	}
+
 	// Rate is checked after identity and blocking, so a blocked peer is told
 	// it is blocked rather than told to slow down, and before authority, so a
 	// peer hammering a node it is not even allowed to ask cannot make the node
 	// write an audit line per attempt.
-	if ok, wait := s.rate.allow(name, time.Now()); !ok {
-		return Decision{Reason: rateReason(wait)}
+	if ok, wait := s.rate.allow(name, now); !ok {
+		if dirty {
+			s.saveLocked()
+		}
+		return Decision{RateLimited: true, Reason: rateReason(wait)}
 	}
+
+	if p.LastSeen.IsZero() || now.Sub(p.LastSeen) >= lastSeenSaveInterval {
+		dirty = true
+	}
+	p.LastSeen = now
+	if dirty {
+		s.saveLocked()
+	}
+
 	if isAsk && !p.MayAsk {
 		return Decision{Reason: fmt.Sprintf(
 			"you may send messages to this node but not ask it to do work. "+
@@ -212,13 +244,19 @@ func (s *Store) SetMayAsk(name string, may bool) error {
 // not met it yet. It never changes a decision already made -- seeding is for
 // the first contact, not a way to overrule someone.
 func (s *Store) Seed(name, key string, mayAsk bool) error {
+	return s.SeedKeys(name, key, "", mayAsk)
+}
+
+// SeedKeys creates an entry pinning both server and client keys if the peer is
+// not yet known.
+func (s *Store) SeedKeys(name, key, clientKey string, mayAsk bool) error {
 	s.mu.Lock()
 	if _, known := s.peers[name]; known {
 		s.mu.Unlock()
 		return nil
 	}
 	s.peers[name] = &Peer{
-		Name: name, Key: key, MayAsk: mayAsk, FirstSeen: time.Now().UTC(),
+		Name: name, Key: key, ClientKey: clientKey, MayAsk: mayAsk, FirstSeen: time.Now().UTC(),
 	}
 	err := s.saveLocked()
 	s.mu.Unlock()
@@ -254,12 +292,25 @@ func (s *Store) SetVerified(name, key string) error {
 	})
 }
 
+// PinKey records a peer's key if it does not already have one pinned.
+func (s *Store) PinKey(name, key string) error {
+	if key == "" {
+		return nil
+	}
+	return s.update(name, func(p *Peer) {
+		if p.Key == "" {
+			p.Key = key
+		}
+	})
+}
+
 // Forget drops what is known about a peer, so its next message pins whatever
 // key it presents. It is the deliberate way to accept a peer that was rebuilt.
 func (s *Store) Forget(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.peers, name)
+	s.rate.forget(name)
 	return s.saveLocked()
 }
 

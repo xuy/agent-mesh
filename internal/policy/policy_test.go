@@ -208,3 +208,19 @@ func TestAllowAllKnownOpensOnlyWhatIsAlreadyKnown(t *testing.T) {
 		t.Error("a peer that arrived after the grant was allowed by it")
 	}
 }
+
+func TestPreAuthorizedPeerStillPinsKeyOnFirstContact(t *testing.T) {
+	s := store(t, false)
+	if err := s.SetMayAsk("alice", true); err != nil {
+		t.Fatal(err)
+	}
+	if d := s.CheckKeys("alice", "srvA", "cliA", true); !d.Allowed {
+		t.Fatalf("pre-authorized peer was refused: %s", d.Reason)
+	}
+	if d := s.CheckKeys("alice", "srvA", "cliB", true); d.Allowed {
+		t.Fatal("different client key with same server key was accepted")
+	}
+	if d := s.CheckKeys("alice", "srvB", "cliA", true); d.Allowed {
+		t.Fatal("different server key was accepted after pre-authorization")
+	}
+}

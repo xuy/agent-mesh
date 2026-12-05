@@ -7,6 +7,7 @@
 package node
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -31,6 +33,12 @@ import (
 // firstMessageTimeout is how long an accepted connection may stay silent
 // before it is dropped.
 const firstMessageTimeout = 30 * time.Second
+
+// maxAskDuration caps how long a peer's deadline can keep an ask alive.
+const maxAskDuration = time.Hour
+
+// maxSeenIDs bounds the duplicate-tell deduplication cache.
+const maxSeenIDs = 4096
 
 const (
 	// hubKeepalive is how often a node pings the coordinator. Each ping draws
@@ -54,7 +62,7 @@ type Node struct {
 
 	srv     *tailcat.Server
 	ad      adapter.Adapter
-	mailbox *adapter.Mailbox // set when the adapter is a mailbox
+	mailbox *adapter.Mailbox // set when the adapter parks questions for `mesh reply`
 
 	// coord is set when this node also runs the mesh's control plane inside
 	// its own daemon, which is the default for the first node in a mesh.
@@ -64,15 +72,19 @@ type Node struct {
 	// policy decides which peers this node deals with and what they may make
 	// it do. Consulted per message, so blocking takes effect immediately
 	// rather than at the next restart.
-	policy *policy.Store
+	policy    *policy.Store
+	policyErr error
 
-	mu      sync.Mutex
-	roster  map[string]ident.Info  // by name, excluding self
-	byAddr  map[netip.Addr]string  // caller tunnel address -> name
-	clients map[string]*peerClient // dialed peers, kept warm
-	hubUp   bool
-	hubConn net.Conn // the live control-plane connection, closed on shutdown
-	started time.Time
+	mu        sync.Mutex
+	roster    map[string]ident.Info  // by name, excluding self
+	byAddr    map[netip.Addr]string  // caller tunnel address -> name
+	clients   map[string]*peerClient // dialed peers, kept warm
+	hubUp     bool
+	hubConn   net.Conn        // the live control-plane connection, closed on shutdown
+	hubClient *tailcat.Client // reused when dialing the coordinator on wire.Port
+	started   time.Time
+
+	rosterSaveMu sync.Mutex
 
 	// spool holds tells for peers that are not reachable, so a message survives
 	// the restart that is the usual reason a peer is missing.
@@ -80,14 +92,34 @@ type Node struct {
 	flushMu  sync.Mutex
 	flushing map[string]bool
 
-	inboxMu sync.Mutex
-	closed  chan struct{}
+	seenMu    sync.Mutex
+	seen      map[string]struct{}
+	seenOrder []string
+
+	inboxMu   sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closed    chan struct{}
+	closeOnce sync.Once
+	exitCh    chan int
+	exitOnce  sync.Once
 
 	// waiters are blocked `mesh wait` calls. An agent that is not polling has
 	// no other way to learn a message arrived, and polling is exactly what
 	// this whole project exists to stop people doing.
 	waitersMu sync.Mutex
 	waiters   map[chan wire.Envelope]struct{}
+}
+
+// Exit returns a channel that receives an exit code when the node requests a
+// clean daemon shutdown (via `mesh down` or relay loss).
+func (n *Node) Exit() <-chan int { return n.exitCh }
+
+func (n *Node) requestExit(code int) {
+	n.exitOnce.Do(func() {
+		n.exitCh <- code
+	})
+	_ = n.Close()
 }
 
 // Subscribe returns a channel that receives inbound messages until release is
@@ -130,10 +162,13 @@ func New(cfg config.Node, m config.Mesh, id *ident.Identity, logf func(string, .
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{
 		cfg: cfg, mesh: m, id: id, logf: logf,
 		roster: map[string]ident.Info{}, byAddr: map[netip.Addr]string{},
-		clients: map[string]*peerClient{}, closed: make(chan struct{}),
+		clients: map[string]*peerClient{}, seen: map[string]struct{}{},
+		ctx: ctx, cancel: cancel, closed: make(chan struct{}),
+		exitCh: make(chan int, 1),
 	}
 	switch {
 	case cfg.Adapter == "exec" && cfg.Exec != "":
@@ -163,8 +198,10 @@ func New(cfg config.Node, m config.Mesh, id *ident.Identity, logf func(string, .
 	openByDefault := n.ad.Kind() == "mailbox" || n.ad.Kind() == "notify"
 	pol, err := policy.Load(config.PeersPath(cfg.Name), openByDefault, cfg.RatePerMinute)
 	if err != nil {
-		logf("reading peer policy: %v (starting with none)", err)
-		pol, _ = policy.Load("", openByDefault, cfg.RatePerMinute)
+		// Fail closed in Start() rather than silently dropping blocks and
+		// pinned keys when an existing peers.json is corrupt or unreadable.
+		n.policyErr = fmt.Errorf("reading peer policy: %w", err)
+		pol, _ = policy.Load("", false, cfg.RatePerMinute)
 	}
 	n.policy = pol
 
@@ -218,8 +255,7 @@ func (n *Node) DropQueued(peer, id string) (int, error) {
 // The roster is the fast path and covers a peer coming back. This covers the
 // case it cannot: a message queued because the tunnel failed while the peer was
 // already online has no transition coming, so without a timer it would wait for
-// a roster change that may never happen. A minute is chosen to be slow enough
-// to be free and fast enough that nobody watches an outbox wondering.
+// a roster change that may never happen.
 func (n *Node) retryQueued() {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -245,10 +281,6 @@ func (n *Node) retryQueued() {
 }
 
 // flushSpool delivers what is queued for a peer that has just come back.
-//
-// It runs off the roster update rather than on a timer: the roster is the only
-// thing that actually knows a peer returned, and a timer would either be slow
-// or spend the mesh's time asking about peers that are still gone.
 func (n *Node) flushSpool(peer string) {
 	if n.spool == nil {
 		return
@@ -278,23 +310,32 @@ func (n *Node) flushSpool(peer string) {
 	// Do not dial a peer the roster says is down. Startup restores the cached
 	// roster before the coordinator has said who is actually up, so without
 	// this every offline peer with a queue costs a full dial timeout for
-	// nothing -- measured at two minutes each.
+	// nothing.
 	if i, ok := n.peer(peer); !ok || !i.Online {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(n.ctx, 2*time.Minute)
 	defer cancel()
 	sent, err := n.spool.Flush(peer, func(env wire.Envelope) error {
 		// The envelope is delivered as it was written -- same ID, so a
 		// redelivery after a crash is a duplicate the receiver can drop, and
 		// same TS, so the receiver can see it was delayed rather than late.
-		return n.deliverTell(ctx, peer, env, nil)
+		derr := n.deliverTell(ctx, peer, env, nil, false)
+		var refused refusedError
+		if errors.As(derr, &refused) {
+			// A deliberate refusal will not become an acceptance on retry;
+			// drop it so newer queued messages behind it are not blocked forever.
+			n.logf("dropping queued message %s for %s: %v", env.ID, peer, refused)
+			return spool.ErrDrop
+		}
+		return derr
 	})
 	if sent > 0 {
 		n.logf("delivered %d queued message(s) to %s", sent, peer)
 	}
 	if err != nil {
-		n.logf("%d message(s) still waiting for %s: %v", len(q)-sent, peer, err)
+		rem, _ := n.spool.Pending(peer)
+		n.logf("%d message(s) still waiting for %s: %v", len(rem), peer, err)
 	}
 }
 
@@ -306,11 +347,17 @@ func (n *Node) Mailbox() *adapter.Mailbox { return n.mailbox }
 
 // Start brings up the node's tunnel and begins serving peers.
 func (n *Node) Start() error {
+	if n.policyErr != nil {
+		return n.policyErr
+	}
 	n.started = time.Now()
 	if n.mesh.Coordinator == n.cfg.Name && n.cfg.Name != "" {
 		n.coord = hub.New(n.mesh, n.logf)
-		n.coord.LoadClaims()
+		if err := n.coord.LoadClaims(); err != nil {
+			return fmt.Errorf("loading hub claims: %w", err)
+		}
 	}
+	n.seedSeenFromInbox()
 	n.pinRegion()
 	n.srv = &tailcat.Server{
 		Key:      n.id.Server,
@@ -328,10 +375,12 @@ func (n *Node) Start() error {
 			return nil
 		},
 	}
+	// Populate cached peers and the tunnel allowlist before accepting tunnels
+	// so plain nodes never start with an empty (allow-everything) allowlist.
+	n.loadRoster()
 	if err := n.srv.Start(); err != nil {
 		return fmt.Errorf("starting tunnel: %w", err)
 	}
-	n.loadRoster()
 
 	if n.coord != nil {
 		// The coordinator's own address is the mesh's bootstrap address, so
@@ -340,11 +389,13 @@ func (n *Node) Start() error {
 		if n.mesh.Hub != blob {
 			n.mesh.Hub = blob
 			if err := n.mesh.Save(); err != nil {
+				_ = n.srv.Close()
 				return fmt.Errorf("publishing the mesh address: %w", err)
 			}
 		}
 		release, err := n.coord.RegisterLocal(n.Info(), n.applyRoster)
 		if err != nil {
+			_ = n.srv.Close()
 			return fmt.Errorf("registering with our own control plane: %w", err)
 		}
 		n.releaseLocal = release
@@ -352,9 +403,9 @@ func (n *Node) Start() error {
 		n.hubUp = true
 		n.mu.Unlock()
 		n.logf("%s is the coordinator for mesh %q", n.cfg.Name, n.mesh.Name)
-		return nil
+	} else {
+		go n.registrar()
 	}
-	go n.registrar()
 	go n.watchRelay()
 	go n.retryQueued()
 	return nil
@@ -376,28 +427,21 @@ func (n *Node) RelayHome() string {
 
 // watchRelay notices when this node has fallen off the mesh.
 //
-// A daemon can be perfectly healthy from the outside -- answering its control
-// socket, listing peers, reporting itself registered -- while its tunnel has no
-// relay home, so no peer can reach it at all. That happened, and it was
-// invisible from this side for an hour: `mesh ping` is answered by tailcat's
-// own stack rather than by this program, so it kept succeeding, and doctor
-// believed it.
-//
 // There is no supported way to re-home the server in place, so the honest
-// recovery is to exit and let the service manager start a fresh one. Exiting
-// deliberately is better than staying up pretending: a node that cannot be
-// reached is not a node, and a restart is seconds.
+// recovery is to exit and let the service manager start a fresh one.
 func (n *Node) watchRelay() {
 	const (
 		checkEvery = 30 * time.Second
 		giveUp     = 2 * time.Minute
 	)
 	lost := time.Time{}
+	t := time.NewTicker(checkEvery)
+	defer t.Stop()
 	for {
 		select {
 		case <-n.closed:
 			return
-		case <-time.After(checkEvery):
+		case <-t.C:
 		}
 		if n.RelayHome() != "" {
 			if !lost.IsZero() {
@@ -413,40 +457,19 @@ func (n *Node) watchRelay() {
 		}
 		if time.Since(lost) >= giveUp {
 			n.logf("still no relay home after %s -- exiting so the service manager can start a fresh tunnel", giveUp)
-			n.Close()
-			os.Exit(1)
+			n.requestExit(1)
+			return
 		}
-	}
-}
-
-// waitUntilServing blocks until the tunnel has a relay home, meaning inbound
-// connections can actually arrive. It reports the reason if it gives up; a node
-// that is slow to home is still worth starting, it just cannot promise it is
-// reachable.
-func (n *Node) waitUntilServing(limit time.Duration) error {
-	deadline := time.Now().Add(limit)
-	for {
-		if st := n.srv.Status(); st != nil && st.Self != nil && st.Self.Relay != "" {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("no relay home after %s", limit)
-		}
-		time.Sleep(200 * time.Millisecond)
 	}
 }
 
 // pinRegion chooses this node's relay once and remembers it, so the node's
 // address is the same every time it starts.
-//
-// The measurement has to happen here rather than being read back out of the
-// address afterwards: tailcat renumbers the region when it embeds it, so an
-// address cannot tell you which public relay produced it.
 func (n *Node) pinRegion() {
 	if n.cfg.Region != 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
 	defer cancel()
 	region, err := config.PickRegion(ctx)
 	if err != nil || region == 0 {
@@ -459,38 +482,48 @@ func (n *Node) pinRegion() {
 	}
 }
 
-// Close shuts the node down.
+// Close shuts the node down cleanly. Safe to call multiple times concurrently.
 func (n *Node) Close() error {
-	select {
-	case <-n.closed:
-	default:
+	var closeErr error
+	n.closeOnce.Do(func() {
+		n.cancel()
 		close(n.closed)
-	}
-	if n.releaseLocal != nil {
-		n.releaseLocal()
-	}
-	n.mu.Lock()
-	for _, pc := range n.clients {
-		pc.cl.Close()
-	}
-	n.clients = map[string]*peerClient{}
-	if n.hubConn != nil {
-		// Let the hub free our name immediately instead of waiting out its
-		// liveness timeout.
-		n.hubConn.Close()
-	}
-	n.mu.Unlock()
-	if n.srv != nil {
-		// The whole TCP stack lives in this process, so tearing it down with
-		// segments still in flight loses them. This is the one place draining
-		// belongs: per-answer it could never complete, because it waits for
-		// every connection to close, including the one carrying the answer.
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		n.srv.DrainTCP(ctx)
-		cancel()
-		return n.srv.Close()
-	}
-	return nil
+
+		if n.releaseLocal != nil {
+			n.releaseLocal()
+		}
+		if n.coord != nil {
+			_ = n.coord.Close()
+		}
+		n.mu.Lock()
+		clients := n.clients
+		n.clients = map[string]*peerClient{}
+		hubConn := n.hubConn
+		n.hubConn = nil
+		hubClient := n.hubClient
+		n.hubClient = nil
+		n.mu.Unlock()
+
+		for _, pc := range clients {
+			if pc.cl != hubClient {
+				pc.cl.Close()
+			}
+		}
+		if hubConn != nil {
+			// Let the hub free our name immediately instead of waiting out its
+			// liveness timeout.
+			hubConn.Close()
+		}
+		if n.srv != nil {
+			// The whole TCP stack lives in this process, so tearing it down
+			// with segments still in flight loses them.
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			n.srv.DrainTCP(ctx)
+			cancel()
+			closeErr = n.srv.Close()
+		}
+	})
+	return closeErr
 }
 
 // Info is this node's roster entry.
@@ -537,6 +570,40 @@ func (n *Node) HubUp() bool {
 	return n.hubUp
 }
 
+// ---------- deduplication ----------
+
+func (n *Node) seedSeenFromInbox() {
+	for _, e := range n.Inbox(maxSeenIDs, true) {
+		if e.Kind == wire.KindTell && e.From != "" && e.ID != "" {
+			n.markSeenTell(e.From, e.ID)
+		}
+	}
+}
+
+func (n *Node) isSeenTell(from, id string) bool {
+	key := from + "\x00" + id
+	n.seenMu.Lock()
+	_, ok := n.seen[key]
+	n.seenMu.Unlock()
+	return ok
+}
+
+func (n *Node) markSeenTell(from, id string) {
+	key := from + "\x00" + id
+	n.seenMu.Lock()
+	defer n.seenMu.Unlock()
+	if _, ok := n.seen[key]; ok {
+		return
+	}
+	if len(n.seenOrder) >= maxSeenIDs {
+		evict := n.seenOrder[0]
+		n.seenOrder = n.seenOrder[1:]
+		delete(n.seen, evict)
+	}
+	n.seen[key] = struct{}{}
+	n.seenOrder = append(n.seenOrder, key)
+}
+
 // ---------- serving ----------
 
 // serveTunnel handles one inbound connection from a peer.
@@ -545,19 +612,15 @@ func (n *Node) serveTunnel(c net.Conn) {
 	wc := wire.NewConn(c)
 
 	// A caller that connects and then says nothing must not hold a goroutine
-	// open indefinitely. This matters most on a coordinator, which accepts
-	// tunnels from nodes it has never met -- that is what joining is -- so
-	// anyone holding its address could otherwise pin resources without ever
-	// sending a byte. The deadline is extended once a real message arrives and
-	// the work begins.
-	wc.SetDeadline(time.Now().Add(firstMessageTimeout))
+	// open indefinitely. The deadline is extended once a real message arrives.
+	_ = wc.SetDeadline(time.Now().Add(firstMessageTimeout))
 
 	// Attribution: the connection's remote address is derived from the
 	// caller's node key, so it names the caller. WireGuard already refused
 	// anyone not on the allowlist, so this only picks which allowed peer it is.
 	caller, ok := n.peerAt(remoteAddr(c))
 	if !ok {
-		wc.Send(wire.Envelope{Kind: wire.KindError, Body: n.cfg.Name + " does not know you. If you are on this mesh, its coordinator may have just restarted; try again in a minute."})
+		_ = wc.Send(wire.Envelope{Kind: wire.KindError, Body: n.cfg.Name + " does not know you. If you are on this mesh, its coordinator may have just restarted; try again in a minute."})
 		return
 	}
 
@@ -567,70 +630,95 @@ func (n *Node) serveTunnel(c net.Conn) {
 	}
 	if e.From != "" && e.From != caller {
 		n.logf("rejecting message claiming to be from %q on %s's connection", e.From, caller)
-		wc.Send(wire.Envelope{Corr: e.ID, Kind: wire.KindError, Body: "sender name does not match your key"})
+		_ = wc.Send(wire.Envelope{Corr: e.ID, Kind: wire.KindError, Body: "sender name does not match your key"})
 		return
 	}
 	e.From = caller
+
+	if !wire.ValidID(e.ID) {
+		_ = wc.Send(wire.Envelope{Kind: wire.KindError, Body: "invalid or missing message id"})
+		return
+	}
+	if e.Kind != wire.KindTell && e.Kind != wire.KindAsk {
+		_ = wc.Send(wire.Envelope{Corr: e.ID, Kind: wire.KindError, Body: "unsupported kind " + string(e.Kind)})
+		return
+	}
 
 	// Authority is decided before anything is spent on the message, and per
 	// message rather than per connection: a peer blocked a moment ago must not
 	// get one more request in on a tunnel it already had -- and must not be
 	// able to make this node write a hundred megabytes to disk on the way to
 	// being refused.
-	d := n.policy.Check(caller, n.peerKey(caller), e.Kind == wire.KindAsk)
+	serverKey, clientKey := n.peerKeys(caller)
+	d := n.policy.CheckKeys(caller, serverKey, clientKey, e.Kind == wire.KindAsk)
 	if !d.Allowed {
-		n.audit(e, "refused", d.Reason)
+		if !d.RateLimited {
+			n.audit(e, "refused", d.Reason)
+		}
 		n.logf("refused %s from %s: %s", e.Kind, caller, d.Reason)
-		wc.Send(wire.Envelope{Corr: e.ID, From: n.cfg.Name, To: caller, Kind: wire.KindError, Body: d.Reason})
+		_ = wc.Send(wire.Envelope{Corr: e.ID, From: n.cfg.Name, To: caller, Kind: wire.KindError, Body: d.Reason})
 		return
 	}
 
-	// An allowed message may take as long as the sender asked for, so the
-	// miserly first-message deadline gives way now.
-	wc.SetDeadline(time.Time{})
+	// Duplicate tell redelivered after a crash or lost ACK: acknowledge without
+	// re-recording or re-waking listeners.
+	if e.Kind == wire.KindTell && len(e.Files) == 0 && n.isSeenTell(caller, e.ID) {
+		_ = wc.Send(wire.Envelope{Corr: e.ID, From: n.cfg.Name, To: caller, Kind: wire.KindAck})
+		return
+	}
 
 	if len(e.Files) > 0 {
 		got, err := n.receiveFiles(wc, e.ID, e.Files)
 		if err != nil {
 			n.logf("attachment from %s failed: %v", caller, err)
-			wc.Send(wire.Envelope{Corr: e.ID, From: n.cfg.Name, To: caller, Kind: wire.KindError, Body: err.Error()})
+			_ = wc.Send(wire.Envelope{Corr: e.ID, From: n.cfg.Name, To: caller, Kind: wire.KindError, Body: err.Error()})
 			return
 		}
 		e.Files = got
 	}
-	n.audit(e, "accepted", "")
 
+	// Clear the receive deadline now that all request frames have arrived.
+	_ = wc.SetDeadline(time.Time{})
+
+	n.audit(e, "accepted", "")
+	if e.Kind == wire.KindTell {
+		n.markSeenTell(caller, e.ID)
+	}
 	n.appendInbox(e)
 	n.notifyWaiters(e)
 
 	switch e.Kind {
 	case wire.KindTell:
-		wc.Send(wire.Envelope{Corr: e.ID, From: n.cfg.Name, To: caller, Kind: wire.KindAck})
+		_ = wc.Send(wire.Envelope{Corr: e.ID, From: n.cfg.Name, To: caller, Kind: wire.KindAck})
 	case wire.KindAsk:
 		n.answer(wc, e)
-	default:
-		wc.Send(wire.Envelope{Corr: e.ID, Kind: wire.KindError, Body: "unsupported kind " + string(e.Kind)})
 	}
 }
 
 func (n *Node) answer(wc *wire.Conn, e wire.Envelope) {
+	now := time.Now()
 	deadline := e.Deadline
 	if deadline.IsZero() {
-		deadline = time.Now().Add(10 * time.Minute)
+		deadline = now.Add(10 * time.Minute)
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	if maxDL := now.Add(maxAskDuration); deadline.After(maxDL) {
+		deadline = maxDL
+	}
+	ctx, cancel := context.WithDeadline(n.ctx, deadline)
 	defer cancel()
 
 	emit := func(chunk string) error {
 		return wc.Send(wire.Envelope{Corr: e.ID, From: n.cfg.Name, To: e.From, Kind: wire.KindChunk, Body: chunk})
 	}
-	answer, err := n.ad.Handle(ctx, adapter.Request{ID: e.ID, From: e.From, Thread: e.Thread, Body: e.Body}, emit)
+	answer, err := n.ad.Handle(ctx, adapter.Request{
+		ID: e.ID, From: e.From, Thread: e.Thread, Body: e.Body, Files: e.Files,
+	}, emit)
 	out := wire.Envelope{Corr: e.ID, From: n.cfg.Name, To: e.From, Kind: wire.KindDone, Body: answer, TS: time.Now().UTC()}
 	if err != nil {
 		out.Kind = wire.KindError
 		out.Body = err.Error()
 	}
-	wc.Send(out)
+	_ = wc.Send(out)
 	n.appendInbox(out)
 }
 
@@ -641,43 +729,48 @@ func (n *Node) answer(wc *wire.Conn, e wire.Envelope) {
 func (n *Node) client(name string) (*tailcat.Client, ident.Info, error) {
 	n.mu.Lock()
 	info, ok := n.roster[name]
-	pc := n.clients[name]
-	n.mu.Unlock()
-
 	if !ok {
+		n.mu.Unlock()
 		return nil, info, fmt.Errorf("no peer named %q on mesh %s (run `mesh peers` to see who is here)", name, n.mesh.Name)
 	}
+	// Reuse the live hub tailcat.Client when dialing the coordinator so two
+	// clients sharing n.id.Client never evict each other on the same DERP relay.
+	if n.hubClient != nil && n.hubUp && n.isCoordinator(info) {
+		cl := n.hubClient
+		n.mu.Unlock()
+		return cl, info, nil
+	}
+	pc := n.clients[name]
 	if pc != nil && pc.blob == info.Blob && pc.started.Equal(info.Started) {
+		n.mu.Unlock()
 		return pc.cl, info, nil
 	}
+	var stale *tailcat.Client
 	if pc != nil {
 		// Either the peer moved, or it restarted behind the same address.
-		pc.cl.Close()
+		stale = pc.cl
 	}
 	cl := &tailcat.Client{
 		Server: tailcat.ConnBlob(info.Blob),
 		Key:    n.id.Client,
 		Logf:   func(string, ...any) {},
 	}
-	n.mu.Lock()
 	n.clients[name] = &peerClient{blob: info.Blob, started: info.Started, cl: cl}
 	n.mu.Unlock()
+
+	if stale != nil {
+		stale.Close()
+	}
 	return cl, info, nil
 }
 
 // dial opens a connection to a peer, retrying once with a fresh client.
-//
-// Bringing up a tunnel for the first time has its own ten-second ceiling inside
-// tailcat, independent of our deadline, so a peer that started moments ago --
-// or restarted while we held a cached client -- fails on the first attempt and
-// succeeds on the second. Retrying here is cheaper than making every caller
-// understand that.
 func (n *Node) dial(ctx context.Context, to string, cl *tailcat.Client) (net.Conn, error) {
 	c, err := cl.DialTCPPort(ctx, wire.Port)
 	if err == nil {
 		return c, nil
 	}
-	n.dropClient(to)
+	n.dropClientIf(to, cl)
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("cannot reach %s before the deadline: %w", to, err)
 	}
@@ -687,23 +780,28 @@ func (n *Node) dial(ctx context.Context, to string, cl *tailcat.Client) (net.Con
 	}
 	c, err = fresh.DialTCPPort(ctx, wire.Port)
 	if err != nil {
-		n.dropClient(to)
+		n.dropClientIf(to, fresh)
 		return nil, fmt.Errorf("cannot reach %s (it may be offline or still starting; `mesh peers` shows who is up): %w", to, err)
 	}
 	return c, nil
 }
 
-// dropClient discards a cached tunnel so the next attempt builds a fresh one.
-// A dial that failed has told us the cached path is dead, whatever the roster
-// still says.
-func (n *Node) dropClient(name string) {
+// dropClientIf discards a cached tunnel only if it is still the failed client,
+// so one goroutine's stale failure never closes another goroutine's healthy one.
+func (n *Node) dropClientIf(name string, cl *tailcat.Client) {
 	n.mu.Lock()
+	if cl == n.hubClient {
+		n.mu.Unlock()
+		return
+	}
 	pc := n.clients[name]
+	if pc == nil || pc.cl != cl {
+		n.mu.Unlock()
+		return
+	}
 	delete(n.clients, name)
 	n.mu.Unlock()
-	if pc != nil {
-		pc.cl.Close()
-	}
+	pc.cl.Close()
 }
 
 // Ask sends a question and waits for the answer, streaming progress to onChunk.
@@ -713,6 +811,10 @@ func (n *Node) Ask(ctx context.Context, to, body, thread string, onChunk func(st
 
 // AskWithFiles is Ask with attachments.
 func (n *Node) AskWithFiles(ctx context.Context, to, body, thread string, files []string, onChunk func(string)) (string, error) {
+	attached, err := describeFiles(files)
+	if err != nil {
+		return "", err
+	}
 	cl, _, err := n.client(to)
 	if err != nil {
 		return "", err
@@ -728,10 +830,10 @@ func (n *Node) AskWithFiles(ctx context.Context, to, body, thread string, files 
 	if !hasDeadline {
 		deadline = time.Now().Add(10 * time.Minute)
 	}
-	attached, err := describeFiles(files)
-	if err != nil {
-		return "", err
-	}
+	_ = wc.SetDeadline(deadline)
+	stopCancel := context.AfterFunc(ctx, func() { _ = wc.SetDeadline(time.Now()) })
+	defer stopCancel()
+
 	id := wire.NewID()
 	req := wire.Envelope{ID: id, From: n.cfg.Name, To: to, Kind: wire.KindAsk, Thread: thread, Body: body, Deadline: deadline, TS: time.Now().UTC(), Files: stripPaths(attached)}
 	if err := wc.Send(req); err != nil {
@@ -743,9 +845,6 @@ func (n *Node) AskWithFiles(ctx context.Context, to, body, thread string, files 
 	n.appendInbox(req)
 
 	for {
-		if d, ok := ctx.Deadline(); ok {
-			wc.SetDeadline(d)
-		}
 		e, err := wc.Recv()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -764,6 +863,8 @@ func (n *Node) AskWithFiles(ctx context.Context, to, body, thread string, files 
 		case wire.KindError:
 			n.appendInbox(e)
 			return "", fmt.Errorf("%s: %s", to, e.Body)
+		default:
+			return "", fmt.Errorf("unexpected %q frame from %s", e.Kind, to)
 		}
 	}
 }
@@ -783,18 +884,6 @@ func (e refusedError) Unwrap() error { return e.err }
 
 // TellWithFiles is Tell with attachments. It reports whether the message was
 // queued rather than delivered.
-//
-// A tell to a peer that is not reachable is spooled instead of failing, because
-// the usual reason a peer is missing is that it restarted a moment ago and
-// losing the message is the worst available outcome. Two things are still
-// refused rather than queued: a name that is not on the mesh at all, since
-// queueing for it would mean waiting for a peer that was never coming, and a
-// refusal the peer sent on purpose.
-//
-// Attachments are not spooled yet. Their bytes stream after the envelope rather
-// than living in it, so queueing one means keeping a copy of the file and
-// deciding what happens when it changes underneath -- worth doing, not worth
-// guessing at. Until then a tell carrying files fails fast and says why.
 func (n *Node) TellWithFiles(ctx context.Context, to, body, thread string, files []string) (bool, error) {
 	attached, err := describeFiles(files)
 	if err != nil {
@@ -811,7 +900,7 @@ func (n *Node) TellWithFiles(ctx context.Context, to, body, thread string, files
 		return true, n.queue(to, req, spool.ReasonOffline)
 	}
 
-	if err := n.deliverTell(ctx, to, req, attached); err != nil {
+	if err := n.deliverTell(ctx, to, req, attached, true); err != nil {
 		var refused refusedError
 		if errors.As(err, &refused) || !known || !n.canQueue(to, attached) {
 			return false, err
@@ -821,8 +910,6 @@ func (n *Node) TellWithFiles(ctx context.Context, to, body, thread string, files
 			reason = spool.ReasonOffline
 		}
 		if qerr := n.queue(to, req, reason); qerr != nil {
-			// Report the original failure; the queue error explains why it
-			// could not be softened.
 			return false, fmt.Errorf("%w (and it could not be queued: %v)", err, qerr)
 		}
 		return true, nil
@@ -853,7 +940,7 @@ func (n *Node) peer(name string) (ident.Info, bool) {
 }
 
 // deliverTell is the wire half of a tell, with no queueing in it.
-func (n *Node) deliverTell(ctx context.Context, to string, req wire.Envelope, attached []wire.File) error {
+func (n *Node) deliverTell(ctx context.Context, to string, req wire.Envelope, attached []wire.File, recordInbox bool) error {
 	cl, _, err := n.client(to)
 	if err != nil {
 		return err
@@ -865,21 +952,31 @@ func (n *Node) deliverTell(ctx context.Context, to string, req wire.Envelope, at
 	defer c.Close()
 	wc := wire.NewConn(c)
 	if d, ok := ctx.Deadline(); ok {
-		wc.SetDeadline(d)
+		_ = wc.SetDeadline(d)
+	} else {
+		_ = wc.SetDeadline(time.Now().Add(2 * time.Minute))
 	}
+	stopCancel := context.AfterFunc(ctx, func() { _ = wc.SetDeadline(time.Now()) })
+	defer stopCancel()
+
 	if err := wc.Send(req); err != nil {
 		return err
 	}
 	if err := sendFiles(wc, n.cfg.Name, to, req.ID, attached); err != nil {
 		return fmt.Errorf("sending attachments to %s: %w", to, err)
 	}
-	n.appendInbox(req)
 	e, err := wc.Recv()
 	if err != nil {
 		return fmt.Errorf("%s did not acknowledge: %w", to, err)
 	}
 	if e.Kind == wire.KindError {
 		return refusedError{fmt.Errorf("%s: %s", to, e.Body)}
+	}
+	if e.Kind != wire.KindAck {
+		return fmt.Errorf("%s answered with unexpected %q frame instead of ack", to, e.Kind)
+	}
+	if recordInbox {
+		n.appendInbox(req)
 	}
 	return nil
 }
@@ -901,14 +998,10 @@ func (n *Node) Ping(ctx context.Context, to string) (PingResult, error) {
 	start := time.Now()
 	pr, err := cl.DiscoPing(ctx)
 	if err != nil {
-		n.dropClient(to)
+		n.dropClientIf(to, cl)
 		return res, fmt.Errorf("cannot reach %s: %w", to, err)
 	}
 	res.Latency = time.Since(start)
-	// A purely numeric region code is tailcat's renumbering of an embedded
-	// region, not a public relay -- it printed "relayed via DERP 1", which
-	// names nothing a reader can look up. Only a real code (nyc, sfo, fra,
-	// tok) is worth showing.
 	if pr.Endpoint != "" {
 		res.Path = "direct " + pr.Endpoint
 	} else if code := pr.DERPRegionCode; code != "" && !isAllDigits(code) {
@@ -931,9 +1024,7 @@ func isAllDigits(s string) bool {
 // ---------- roster ----------
 
 // isCoordinator reports whether a roster entry is the node whose address this
-// mesh is joined through. No field says so -- an invite deliberately does not
-// carry the coordinator's name (§14) -- but the mesh's address embeds its key,
-// so comparing them answers it exactly.
+// mesh is joined through.
 func (n *Node) isCoordinator(i ident.Info) bool {
 	if n.mesh.Hub == "" || i.ServerPub == "" {
 		return false
@@ -945,32 +1036,50 @@ func (n *Node) isCoordinator(i ident.Info) bool {
 	return ident.PubText(ci.ServerPublic.NodePublic) == i.ServerPub
 }
 
-// peerKey returns the server key the roster currently advertises for a peer,
-// which is what the policy store pins and compares against.
+// peerKey returns the server key the roster currently advertises for a peer.
 func (n *Node) peerKey(name string) string {
+	s, _ := n.peerKeys(name)
+	return s
+}
+
+func (n *Node) peerKeys(name string) (serverPub, clientPub string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.roster[name].ServerPub
+	i := n.roster[name]
+	return i.ServerPub, i.ClientPub
 }
 
 // Policy exposes this node's peer decisions to the control socket.
 func (n *Node) Policy() *policy.Store { return n.policy }
 
+// rebuildByAddrLocked deterministically maps each peer's tunnel address to its
+// name, preferring online entries if two entries ever share a ClientPub.
+func (n *Node) rebuildByAddrLocked() {
+	n.byAddr = map[netip.Addr]string{}
+	names := make([]string, 0, len(n.roster))
+	for name := range n.roster {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	// Offline first, then online overwrites any stale offline entry.
+	for _, wantOnline := range []bool{false, true} {
+		for _, name := range names {
+			i := n.roster[name]
+			if i.Online != wantOnline {
+				continue
+			}
+			if a, err := i.ClientAddr(); err == nil {
+				n.byAddr[a] = i.Name
+			}
+		}
+	}
+}
+
 // ForgetPeer drops a peer from the roster as well as from the policy store.
-//
-// Keeping peers we have known is what stops a coordinator restart turning them
-// into strangers, but it also means a node that is gone for good never leaves.
-// Forgetting is the way to say it is gone: the roster entry goes, and the next
-// message from that name pins whatever key it presents.
 func (n *Node) ForgetPeer(name string) {
 	n.mu.Lock()
 	delete(n.roster, name)
-	n.byAddr = map[netip.Addr]string{}
-	for _, i := range n.roster {
-		if a, err := i.ClientAddr(); err == nil {
-			n.byAddr[a] = i.Name
-		}
-	}
+	n.rebuildByAddrLocked()
 	remaining := make([]ident.Info, 0, len(n.roster))
 	for _, i := range n.roster {
 		remaining = append(remaining, i)
@@ -982,7 +1091,7 @@ func (n *Node) ForgetPeer(name string) {
 	if pc != nil {
 		pc.cl.Close()
 	}
-	n.saveRoster(remaining)
+	n.persistRoster(remaining, true)
 }
 
 func (n *Node) peerAt(a netip.Addr) (string, bool) {
@@ -993,79 +1102,69 @@ func (n *Node) peerAt(a netip.Addr) (string, bool) {
 }
 
 // allowlisting reports whether this node restricts tunnels to known peers.
-//
-// A coordinator must not: accepting a tunnel from a node it has never seen is
-// exactly what joining is, and tailcat's allowlist is per-tunnel rather than
-// per-port, so switching it on would make the mesh unjoinable the moment the
-// coordinator learned its first peer. Identity is still enforced a layer up --
-// serveTunnel drops a caller that is not in the roster, and registering
-// requires the mesh's join key.
 func (n *Node) allowlisting() bool { return n.coord == nil }
 
-// applyRoster replaces what this node knows about the mesh and widens the
-// tunnel allowlist to match.
-//
-// Allowlisting is add-only for the life of the process: tailcat can grant a
-// peer key but not revoke one. A peer removed from the mesh therefore stays
-// dialable until the daemon restarts, which is the honest limit of this
-// prototype rather than a property to rely on.
+// applyRoster merges a live roster push from the coordinator, widens the
+// tunnel allowlist, persists the cache, and triggers spool drains.
 func (n *Node) applyRoster(rs []ident.Info) {
+	n.mergeRoster(rs, true)
+}
+
+// applyCachedRoster restores offline peers from disk at startup without
+// marking them online, saving back to disk, or dialing them for spool drains.
+func (n *Node) applyCachedRoster(rs []ident.Info) {
+	n.mergeRoster(rs, false)
+}
+
+func (n *Node) mergeRoster(rs []ident.Info, live bool) {
 	n.mu.Lock()
 	next := map[string]ident.Info{}
+	liveClientPubs := map[string]string{}
 	var returned []string
 	for _, i := range rs {
-		if i.Name == n.cfg.Name {
+		if i.Name == n.cfg.Name || i.Name == "" {
 			continue
 		}
-		// Every online peer is a candidate to drain, not only one that just
-		// came back. A message queued as "unreachable" was queued while the
-		// peer was already online, so a transition that never happens would
-		// leave it waiting forever -- a queue that does not drain is the
-		// silent loss this replaces, wearing a different hat.
-		returned = append(returned, i.Name)
-		i.Online = true
+		i.Online = live
+		if live {
+			returned = append(returned, i.Name)
+			if i.ClientPub != "" {
+				liveClientPubs[i.ClientPub] = i.Name
+			}
+		}
 		next[i.Name] = i
 	}
-	// A peer missing from this roster is not a peer we have never met. The
-	// coordinator builds the roster from its live sessions, so a restart
-	// reports an empty mesh until everyone reconnects -- and forgetting them
-	// in that window would make us reject their messages with "you are not in
-	// the roster", which is both wrong and alarming. Keep what we knew, marked
-	// offline, and let presence come from the roster while identity persists.
+	// Keep previously known peers marked offline across coordinator restarts,
+	// unless a live peer has taken over that ClientPub.
 	for name, prev := range n.roster {
-		if _, live := next[name]; !live {
+		if _, present := next[name]; !present {
+			if prev.ClientPub != "" {
+				if owner, taken := liveClientPubs[prev.ClientPub]; taken && owner != name {
+					continue
+				}
+			}
 			prev.Online = false
 			next[name] = prev
 		}
 	}
 	n.roster = next
-	n.byAddr = map[netip.Addr]string{}
-	for _, i := range n.roster {
-		if a, err := i.ClientAddr(); err == nil {
-			n.byAddr[a] = i.Name
-		}
-	}
+	n.rebuildByAddrLocked()
 	names := make([]ident.Info, 0, len(n.roster))
 	for _, i := range n.roster {
 		names = append(names, i)
 	}
 	n.mu.Unlock()
 
-	// The roster can be applied before the tunnel exists -- a cached roster is
-	// loaded at startup, and tests apply one directly -- so there may be no
-	// server to widen yet. Start installs the allowlist again once it is up.
-	// The mesh's coordinator starts trusted, because joining its mesh is how
-	// this node said yes. Someone had to hand over the join key and someone
-	// had to accept it, and requiring a second, per-pair approval afterwards
-	// is friction that buys nothing: a stranger cannot become the coordinator
-	// without already holding the address everyone dials.
-	//
-	// Every other peer still has to be allowed. Being on a mesh together is
-	// not the same as being the node whose mesh it is.
+	// Seed coordinator trust only when a single unambiguous entry matches the
+	// mesh's Hub address.
+	var coords []ident.Info
 	for _, i := range names {
 		if n.isCoordinator(i) {
-			n.policy.Seed(i.Name, i.ServerPub, true)
+			coords = append(coords, i)
 		}
+	}
+	if len(coords) == 1 {
+		_ = n.policy.SeedKeys(coords[0].Name, coords[0].ServerPub, coords[0].ClientPub, true)
 	}
 
 	if n.allowlisting() && n.srv != nil {
@@ -1074,6 +1173,9 @@ func (n *Node) applyRoster(rs []ident.Info) {
 				n.srv.AddAllowedClient(k)
 			}
 		}
+	}
+	if !live {
+		return
 	}
 	n.saveRoster(names)
 
@@ -1084,17 +1186,20 @@ func (n *Node) applyRoster(rs []ident.Info) {
 	}
 }
 
-// saveRoster caches the roster so loadRoster can restore it on a start with no
-// hub to ask.
-//
-// An empty roster is never cached. The coordinator builds the roster from its
-// live sessions, so every coordinator restart pushes one that holds only the
-// nodes that have reconnected so far -- briefly none of them. Writing that
-// through would erase the cache at exactly the moment it is the only way left
-// to reach anyone, which is the outage loadRoster exists for. A stale peer
-// costs a failed dial; an erased cache costs the mesh.
+// saveRoster caches a non-empty roster so loadRoster can restore it on a start
+// with no hub to ask.
 func (n *Node) saveRoster(rs []ident.Info) {
+	n.persistRoster(rs, false)
+}
+
+func (n *Node) persistRoster(rs []ident.Info, allowEmpty bool) {
+	if len(rs) == 0 && !allowEmpty {
+		return
+	}
+	n.rosterSaveMu.Lock()
+	defer n.rosterSaveMu.Unlock()
 	if len(rs) == 0 {
+		_ = os.Remove(config.RosterPath(n.cfg.Name))
 		return
 	}
 	if err := config.WriteJSON(config.RosterPath(n.cfg.Name), rs); err != nil {
@@ -1116,7 +1221,7 @@ func (n *Node) loadRoster() {
 	for i := range rs {
 		rs[i].Online = false
 	}
-	n.applyRoster(rs)
+	n.applyCachedRoster(rs)
 	n.logf("restored %d peers from cache", len(rs))
 }
 
@@ -1130,7 +1235,11 @@ func (n *Node) registrar() {
 			return
 		default:
 		}
-		if err := n.registerOnce(); err != nil {
+		wasUp, err := n.registerOnce()
+		if wasUp {
+			backoff = time.Second
+		}
+		if err != nil {
 			n.logf("hub: %v (retrying in %s)", err, backoff.Round(time.Second))
 		}
 		n.mu.Lock()
@@ -1148,9 +1257,9 @@ func (n *Node) registrar() {
 	}
 }
 
-func (n *Node) registerOnce() error {
+func (n *Node) registerOnce() (bool, error) {
 	if n.mesh.Hub == "" {
-		return fmt.Errorf("this node has no hub configured")
+		return false, fmt.Errorf("this node has no hub configured")
 	}
 	cl := &tailcat.Client{
 		Server: tailcat.ConnBlob(n.mesh.Hub),
@@ -1159,28 +1268,45 @@ func (n *Node) registerOnce() error {
 	}
 	defer cl.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(n.ctx, 45*time.Second)
 	c, err := cl.DialTCPPort(ctx, wire.HubPort)
 	cancel()
 	if err != nil {
-		return fmt.Errorf("cannot reach the hub: %w", err)
+		return false, fmt.Errorf("cannot reach the hub: %w", err)
 	}
 	defer c.Close()
+
 	n.mu.Lock()
+	select {
+	case <-n.closed:
+		n.mu.Unlock()
+		return false, nil
+	default:
+	}
 	n.hubConn = c
+	n.hubClient = cl
 	n.mu.Unlock()
 	defer func() {
 		n.mu.Lock()
 		if n.hubConn == c {
 			n.hubConn = nil
 		}
+		if n.hubClient == cl {
+			n.hubClient = nil
+		}
 		n.mu.Unlock()
 	}()
 
 	enc := json.NewEncoder(c)
-	dec := json.NewDecoder(c)
-	if err := enc.Encode(hub.Req{V: wire.Version, Op: "register", Join: n.mesh.Join, Node: n.Info()}); err != nil {
-		return err
+	var writeMu sync.Mutex
+	sendReq := func(req hub.Req) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return enc.Encode(req)
+	}
+	if err := sendReq(hub.Req{V: wire.Version, Op: "register", Join: n.mesh.Join, Node: n.Info()}); err != nil {
+		return false, err
 	}
 
 	// Keepalive doubles as the hub's liveness signal for this node.
@@ -1196,24 +1322,21 @@ func (n *Node) registerOnce() error {
 			case <-n.closed:
 				return
 			case <-t.C:
-				enc.Encode(hub.Req{V: wire.Version, Op: "ping", Join: n.mesh.Join})
+				_ = sendReq(hub.Req{V: wire.Version, Op: "ping", Join: n.mesh.Join})
 			}
 		}
 	}()
 
+	r := bufio.NewReaderSize(c, 32*1024)
+	wasUp := false
 	for {
-		// A coordinator that dies without closing cleanly leaves this read
-		// blocked forever: the tunnel is gone but netstack has nothing to
-		// report, so the node would sit holding a dead connection and never
-		// re-register. The deadline is the only reliable signal. It is well
-		// clear of the 30s keepalive, each of which draws a reply.
-		c.SetReadDeadline(time.Now().Add(hubSilenceTimeout))
+		_ = c.SetReadDeadline(time.Now().Add(hubSilenceTimeout))
 		var resp hub.Resp
-		if err := dec.Decode(&resp); err != nil {
-			return fmt.Errorf("lost the hub connection: %w", err)
+		if err := wire.ReadJSONLine(r, wire.MaxFrameBytes, &resp); err != nil {
+			return wasUp, fmt.Errorf("lost the hub connection: %w", err)
 		}
 		if resp.Error != "" {
-			return fmt.Errorf("%s", resp.Error)
+			return wasUp, fmt.Errorf("%s", resp.Error)
 		}
 		if resp.Roster != nil {
 			n.applyRoster(resp.Roster)
@@ -1221,14 +1344,22 @@ func (n *Node) registerOnce() error {
 			was := n.hubUp
 			n.hubUp = true
 			n.mu.Unlock()
+			wasUp = true
 			if !was {
-				n.logf("registered with mesh %q; %d peer(s) online", resp.Mesh, len(resp.Roster)-1)
+				peersOnline := len(resp.Roster) - 1
+				if peersOnline < 0 {
+					peersOnline = 0
+				}
+				n.logf("registered with mesh %q; %d peer(s) online", resp.Mesh, peersOnline)
 			}
 		}
 	}
 }
 
 func remoteAddr(c net.Conn) netip.Addr {
+	if c.RemoteAddr() == nil {
+		return netip.Addr{}
+	}
 	ap, err := netip.ParseAddrPort(c.RemoteAddr().String())
 	if err != nil {
 		return netip.Addr{}

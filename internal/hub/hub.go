@@ -7,17 +7,18 @@
 package hub
 
 import (
+	"bufio"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/tailscale/tailcat"
@@ -50,30 +51,55 @@ type Resp struct {
 // it as gone. Nodes ping every 15s, so this tolerates two missed pings.
 const sessionTimeout = 45 * time.Second
 
+// writeTimeout bounds control-plane writes so a stalled peer cannot block the
+// hub or pin a writer goroutine indefinitely.
+const writeTimeout = 10 * time.Second
+
+// claim binds a mesh name to both halves of a node's permanent identity.
+//
+// Binding both ServerPub and ClientPub is what prevents impersonation:
+// WireGuard proves ClientPub on the inbound connection, while ServerPub is
+// public in the roster. UnmarshalJSON accepts legacy plain-string ServerPub
+// claims written by earlier versions and backfills ClientPub on reconnect.
+type claim struct {
+	ServerPub string `json:"server_pub"`
+	ClientPub string `json:"client_pub,omitempty"`
+}
+
+func (c *claim) UnmarshalJSON(data []byte) error {
+	var legacy string
+	if err := json.Unmarshal(data, &legacy); err == nil {
+		c.ServerPub = legacy
+		c.ClientPub = ""
+		return nil
+	}
+	type raw claim
+	var r raw
+	if err := json.Unmarshal(data, &r); err != nil {
+		return err
+	}
+	*c = claim(r)
+	return nil
+}
+
 // Hub is the running control plane.
 type Hub struct {
 	mesh config.Mesh
 	logf func(string, ...any)
 
 	mu       sync.Mutex
-	claims   map[string]string // name -> server public key, persisted
+	claims   map[string]claim // name -> permanent identity, persisted
 	sessions map[string]*session
 	srv      *tailcat.Server
 }
 
-// session is one registered node. Its send func hides how the roster reaches
-// that node: over a tunnel for a remote one, by direct call for the node that
-// is itself running this hub.
+// session is one registered node. Remote sessions coalesce roster updates onto
+// a 1-deep signal channel drained by a dedicated writer goroutine so a slow
+// peer can never stall broadcasts or receive rosters out of order.
 type session struct {
-	info ident.Info
-	send func(Resp)
-	mu   sync.Mutex // serializes pushes, so two rosters never interleave
-}
-
-func (s *session) push(r Resp) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.send(r)
+	info    ident.Info
+	notify  func() // non-blocking signal for latest roster
+	closeFn func() // closes underlying connection on eviction or shutdown
 }
 
 // New returns a hub for the given mesh.
@@ -81,7 +107,7 @@ func New(m config.Mesh, logf func(string, ...any)) *Hub {
 	if logf == nil {
 		logf = log.Printf
 	}
-	return &Hub{mesh: m, logf: logf, claims: map[string]string{}, sessions: map[string]*session{}}
+	return &Hub{mesh: m, logf: logf, claims: map[string]claim{}, sessions: map[string]*session{}}
 }
 
 func claimsPath() string { return filepath.Join(config.HubDir(), "claims.json") }
@@ -117,24 +143,26 @@ func Running() (State, bool) {
 	if err != nil || json.Unmarshal(b, &st) != nil || st.PID == 0 {
 		return st, false
 	}
-	p, err := os.FindProcess(st.PID)
-	if err != nil {
-		return st, false
-	}
-	return st, p.Signal(syscall.Signal(0)) == nil
+	return st, processAlive(st.PID)
 }
 
-func loadHubKey() (key.NodePrivate, tailcfg.DERPRegionID) {
+func loadHubKey() (key.NodePrivate, tailcfg.DERPRegionID, error) {
 	var k key.NodePrivate
 	b, err := os.ReadFile(keyPath())
 	if err != nil {
-		return key.NewNode(), 0
+		if os.IsNotExist(err) {
+			return key.NewNode(), 0, nil
+		}
+		return k, 0, fmt.Errorf("reading %s: %w", keyPath(), err)
 	}
 	var hk hubKey
-	if json.Unmarshal(b, &hk) != nil || k.UnmarshalText([]byte(hk.Key)) != nil {
-		return key.NewNode(), 0
+	if err := json.Unmarshal(b, &hk); err != nil {
+		return k, 0, fmt.Errorf("parsing %s: %w", keyPath(), err)
 	}
-	return k, hk.Region
+	if err := k.UnmarshalText([]byte(hk.Key)); err != nil || k.IsZero() {
+		return k, 0, fmt.Errorf("invalid key in %s", keyPath())
+	}
+	return k, hk.Region, nil
 }
 
 func saveHubKey(k key.NodePrivate, region tailcfg.DERPRegionID) error {
@@ -148,8 +176,13 @@ func saveHubKey(k key.NodePrivate, region tailcfg.DERPRegionID) error {
 // Start brings up the hub's tunnel and begins accepting nodes. It returns the
 // hub's ConnBlob, which is the mesh's bootstrap address.
 func (h *Hub) Start() (string, error) {
-	h.loadClaims()
-	k, region := loadHubKey()
+	if err := h.LoadClaims(); err != nil {
+		return "", err
+	}
+	k, region, err := loadHubKey()
+	if err != nil {
+		return "", err
+	}
 	if region == 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		if r, err := config.PickRegion(ctx); err == nil && r != 0 {
@@ -174,13 +207,6 @@ func (h *Hub) Start() (string, error) {
 		return "", err
 	}
 	blob := h.srv.ConnBlob()
-	if region == 0 {
-		// First start: pin whichever relay the netcheck chose, so the
-		// address we are about to publish keeps working.
-		if ci, err := tailcat.ParseConnBlob(blob); err == nil {
-			region = ci.RegionID
-		}
-	}
 	if err := saveHubKey(k, region); err != nil {
 		h.logf("hub: saving key: %v", err)
 	}
@@ -190,25 +216,48 @@ func (h *Hub) Start() (string, error) {
 	return string(blob), nil
 }
 
-// Close shuts the hub down.
+// Close shuts the hub down, closing any active remote control sessions.
 func (h *Hub) Close() error {
-	os.Remove(StatePath())
-	if h.srv == nil {
+	h.mu.Lock()
+	closers := make([]func(), 0, len(h.sessions))
+	for _, s := range h.sessions {
+		if s.closeFn != nil {
+			closers = append(closers, s.closeFn)
+		}
+	}
+	srv := h.srv
+	h.mu.Unlock()
+
+	for _, fn := range closers {
+		fn()
+	}
+	if srv == nil {
 		return nil
 	}
-	return h.srv.Close()
+	os.Remove(StatePath())
+	return srv.Close()
 }
 
-func (h *Hub) loadClaims() {
+func (h *Hub) loadClaims() error {
 	b, err := os.ReadFile(claimsPath())
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("reading %s: %w", claimsPath(), err)
 	}
-	json.Unmarshal(b, &h.claims)
+	loaded := map[string]claim{}
+	if err := json.Unmarshal(b, &loaded); err != nil {
+		return fmt.Errorf("parsing %s: %w", claimsPath(), err)
+	}
+	h.mu.Lock()
+	h.claims = loaded
+	h.mu.Unlock()
+	return nil
 }
 
-func (h *Hub) saveClaimsLocked() {
-	if err := config.WriteJSON(claimsPath(), h.claims); err != nil {
+func (h *Hub) saveClaims(snapshot map[string]claim) {
+	if err := config.WriteJSON(claimsPath(), snapshot); err != nil {
 		h.logf("hub: saving claims: %v", err)
 	}
 }
@@ -220,29 +269,31 @@ func (h *Hub) Handle(c net.Conn) { h.serve(c) }
 
 // LoadClaims reads the persisted name claims. Start does this itself; a hub
 // embedded in a node calls it directly.
-func (h *Hub) LoadClaims() { h.loadClaims() }
+func (h *Hub) LoadClaims() error { return h.loadClaims() }
 
 // RegisterLocal registers the node that is running this hub, without a
 // connection. onRoster receives the roster now and on every later change.
 // The returned func unregisters.
 func (h *Hub) RegisterLocal(info ident.Info, onRoster func([]ident.Info)) (func(), error) {
-	sess, err := h.register(info, netip.Addr{}, func(r Resp) {
-		if r.Roster != nil {
-			onRoster(r.Roster)
-		}
-	})
+	var localMu sync.Mutex
+	notify := func() {
+		r := h.roster()
+		localMu.Lock()
+		onRoster(r)
+		localMu.Unlock()
+	}
+	sess, err := h.register(info, netip.Addr{}, true, notify, nil)
 	if err != nil {
 		return nil, err
 	}
-	onRoster(h.roster())
-	h.broadcast()
+	h.broadcast(nil)
 	return func() {
 		h.mu.Lock()
 		if h.sessions[info.Name] == sess {
 			delete(h.sessions, info.Name)
 		}
 		h.mu.Unlock()
-		h.broadcast()
+		h.broadcast(nil)
 	}, nil
 }
 
@@ -252,23 +303,55 @@ func (h *Hub) RegisterLocal(info ident.Info, onRoster func([]ident.Info)) (func(
 func (h *Hub) serve(c net.Conn) {
 	defer c.Close()
 	remote := remoteAddr(c)
+	if !remote.IsValid() {
+		return
+	}
+
 	var registered string
 	var mine *session
 
-	dec := json.NewDecoder(c)
+	r := bufio.NewReaderSize(c, 32*1024)
 	enc := json.NewEncoder(c)
-	// Once registered, the hub may push a roster from another goroutine at any
-	// time. Every write to this connection goes through one lock or two JSON
-	// documents would interleave on the wire.
-	reply := func(r Resp) {
-		if mine != nil {
-			mine.push(r)
-			return
+	var writeMu sync.Mutex
+	writeResp := func(resp Resp) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = c.SetWriteDeadline(time.Now().Add(writeTimeout))
+		if err := enc.Encode(resp); err != nil {
+			c.Close()
+			return err
 		}
-		enc.Encode(r)
+		return nil
+	}
+
+	// Dedicated coalescing pusher so slow peers never block broadcast() and
+	// always see the newest roster snapshot rather than stale queued ones.
+	pushCh := make(chan struct{}, 1)
+	stopPush := make(chan struct{})
+	pushDone := make(chan struct{})
+	go func() {
+		defer close(pushDone)
+		for {
+			select {
+			case <-stopPush:
+				return
+			case <-pushCh:
+				if err := writeResp(Resp{V: wire.Version, OK: true, Mesh: h.mesh.Name, Roster: h.roster()}); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	signalPush := func() {
+		select {
+		case pushCh <- struct{}{}:
+		default:
+		}
 	}
 
 	defer func() {
+		close(stopPush)
+		<-pushDone
 		if registered == "" {
 			return
 		}
@@ -283,7 +366,7 @@ func (h *Hub) serve(c net.Conn) {
 		h.mu.Unlock()
 		if still {
 			h.logf("hub: %s left", registered)
-			h.broadcast()
+			h.broadcast(nil)
 		}
 	}()
 
@@ -291,82 +374,140 @@ func (h *Hub) serve(c net.Conn) {
 		// A node that dies takes its tunnel with it, and netstack may never
 		// deliver a FIN, so a blocked read would hold the name forever. The
 		// deadline is the real liveness signal; nodes ping well inside it.
-		c.SetReadDeadline(time.Now().Add(sessionTimeout))
+		_ = c.SetReadDeadline(time.Now().Add(sessionTimeout))
 		var req Req
-		if err := dec.Decode(&req); err != nil {
+		if err := wire.ReadJSONLine(r, wire.MaxFrameBytes, &req); err != nil {
 			return
 		}
 		if subtle.ConstantTimeCompare([]byte(req.Join), []byte(h.mesh.Join)) != 1 {
-			reply(Resp{V: wire.Version, Error: "bad join key for mesh " + h.mesh.Name})
+			_ = writeResp(Resp{V: wire.Version, Error: "bad join key for mesh " + h.mesh.Name})
 			return
 		}
 		switch req.Op {
 		case "roster":
-			reply(Resp{V: wire.Version, OK: true, Mesh: h.mesh.Name, Roster: h.roster()})
+			if err := writeResp(Resp{V: wire.Version, OK: true, Mesh: h.mesh.Name, Roster: h.roster()}); err != nil {
+				return
+			}
 		case "ping":
 			h.mu.Lock()
 			if mine != nil {
 				mine.info.Seen = time.Now().UTC()
 			}
 			h.mu.Unlock()
-			reply(Resp{V: wire.Version, OK: true})
+			if err := writeResp(Resp{V: wire.Version, OK: true}); err != nil {
+				return
+			}
 		case "register":
-			sess, err := h.register(req.Node, remote, func(r Resp) { enc.Encode(r) })
+			if mine != nil {
+				_ = writeResp(Resp{V: wire.Version, Error: "this connection is already registered"})
+				return
+			}
+			sess, err := h.register(req.Node, remote, false, signalPush, func() { c.Close() })
 			if err != nil {
-				reply(Resp{V: wire.Version, Error: err.Error()})
+				_ = writeResp(Resp{V: wire.Version, Error: err.Error()})
 				return
 			}
 			registered, mine = sess.info.Name, sess
-			reply(Resp{V: wire.Version, OK: true, Mesh: h.mesh.Name, Roster: h.roster()})
-			h.broadcast()
+			if err := writeResp(Resp{V: wire.Version, OK: true, Mesh: h.mesh.Name, Roster: h.roster()}); err != nil {
+				return
+			}
+			h.broadcast(sess)
 		default:
-			reply(Resp{V: wire.Version, Error: "unknown op " + req.Op})
+			_ = writeResp(Resp{V: wire.Version, Error: "unknown op " + req.Op})
 			return
 		}
 	}
 }
 
-// register admits a node, enforcing the two rules that make a name mean
-// something: the caller must actually hold the client key it claims, and a
-// name, once claimed, belongs to one server key forever.
-func (h *Hub) register(info ident.Info, remote netip.Addr, send func(Resp)) (*session, error) {
-	if info.Name == "" {
-		return nil, fmt.Errorf("a node must register a name")
+// register admits a node, enforcing the rules that make a name mean something:
+// the caller must actually hold the client key it claims, keys are unique
+// across names, and a name once claimed belongs to one identity forever.
+func (h *Hub) register(info ident.Info, remote netip.Addr, local bool, notify func(), closeFn func()) (*session, error) {
+	if err := config.ValidateNodeName(info.Name); err != nil {
+		return nil, err
 	}
 	if info.Blob == "" || info.ServerPub == "" || info.ClientPub == "" {
 		return nil, fmt.Errorf("incomplete registration for %q", info.Name)
 	}
-	want, err := info.ClientAddr()
-	if err != nil {
+	sp, err := ident.ParsePub(info.ServerPub)
+	if err != nil || sp.IsZero() {
+		return nil, fmt.Errorf("unparseable server key: %w", err)
+	}
+	cp, err := ident.ParsePub(info.ClientPub)
+	if err != nil || cp.IsZero() {
 		return nil, fmt.Errorf("unparseable client key: %w", err)
 	}
-	if remote.IsValid() && want != remote {
-		return nil, fmt.Errorf("client key does not match the connection it arrived on")
+	if sp == cp {
+		return nil, fmt.Errorf("server and client keys must differ for %q", info.Name)
+	}
+	if ci, err := tailcat.ParseConnBlob(tailcat.ConnBlob(info.Blob)); err == nil {
+		if ident.PubText(ci.ServerPublic.NodePublic) != info.ServerPub {
+			return nil, fmt.Errorf("server key does not match the advertised address for %q", info.Name)
+		}
+	}
+	want := ident.Addr(cp)
+	if !local {
+		if !remote.IsValid() || want != remote {
+			return nil, fmt.Errorf("client key does not match the connection it arrived on")
+		}
 	}
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if prior, ok := h.claims[info.Name]; ok && prior != info.ServerPub {
-		return nil, fmt.Errorf("the name %q is already claimed by another node", info.Name)
+	if prior, ok := h.claims[info.Name]; ok {
+		if prior.ServerPub != info.ServerPub {
+			h.mu.Unlock()
+			return nil, fmt.Errorf("the name %q is already claimed by another node", info.Name)
+		}
+		if prior.ClientPub != "" && prior.ClientPub != info.ClientPub {
+			h.mu.Unlock()
+			return nil, fmt.Errorf("the name %q is already claimed by another node", info.Name)
+		}
 	}
+	// Reject key reuse across distinct names so no peer can spoof another
+	// node's ServerPub (e.g. the coordinator's) or hijack another peer's
+	// ClientPub attribution.
+	for other, cl := range h.claims {
+		if other == info.Name {
+			continue
+		}
+		if cl.ServerPub == info.ServerPub || (cl.ClientPub != "" && cl.ClientPub == info.ClientPub) {
+			h.mu.Unlock()
+			return nil, fmt.Errorf("this node's key is already registered under %q", other)
+		}
+	}
+	var replaced *session
 	if live, ok := h.sessions[info.Name]; ok {
-		if live.info.ServerPub != info.ServerPub {
+		if live.info.ServerPub != info.ServerPub || live.info.ClientPub != info.ClientPub {
+			h.mu.Unlock()
 			return nil, fmt.Errorf("%q is already connected from another node", info.Name)
 		}
 		// Same node, restarted. Its old session is a ghost: take the name back
 		// rather than locking the node out of its own identity.
 		h.logf("hub: %s reconnected, replacing its previous session", info.Name)
+		replaced = live
 		delete(h.sessions, info.Name)
 	}
-	h.claims[info.Name] = info.ServerPub
-	h.saveClaimsLocked()
+	wantClaim := claim{ServerPub: info.ServerPub, ClientPub: info.ClientPub}
+	var claimsSnap map[string]claim
+	if h.claims[info.Name] != wantClaim {
+		h.claims[info.Name] = wantClaim
+		claimsSnap = maps.Clone(h.claims)
+	}
 
 	info.Mesh = h.mesh.Name
 	info.Seen = time.Now().UTC()
 	info.Online = true
-	sess := &session{info: info, send: send}
+	sess := &session{info: info, notify: notify, closeFn: closeFn}
 	h.sessions[info.Name] = sess
 	h.logf("hub: %s joined (%s)", info.Name, info.Agent)
+	h.mu.Unlock()
+
+	if replaced != nil && replaced.closeFn != nil {
+		replaced.closeFn()
+	}
+	if claimsSnap != nil {
+		h.saveClaims(claimsSnap)
+	}
 	return sess, nil
 }
 
@@ -380,22 +521,28 @@ func (h *Hub) roster() []ident.Info {
 	return out
 }
 
-// broadcast pushes the current roster to every connected node, so a new peer
-// is dialable everywhere within milliseconds of joining.
-func (h *Hub) broadcast() {
-	r := h.roster()
+// broadcast notifies every connected node (except skip, if non-nil) to push a
+// fresh roster, so a new peer is dialable everywhere within milliseconds.
+func (h *Hub) broadcast(skip *session) {
 	h.mu.Lock()
 	ss := make([]*session, 0, len(h.sessions))
 	for _, s := range h.sessions {
-		ss = append(ss, s)
+		if s != skip {
+			ss = append(ss, s)
+		}
 	}
 	h.mu.Unlock()
 	for _, s := range ss {
-		s.push(Resp{V: wire.Version, OK: true, Mesh: h.mesh.Name, Roster: r})
+		if s.notify != nil {
+			s.notify()
+		}
 	}
 }
 
 func remoteAddr(c net.Conn) netip.Addr {
+	if c.RemoteAddr() == nil {
+		return netip.Addr{}
+	}
 	ap, err := netip.ParseAddrPort(c.RemoteAddr().String())
 	if err != nil {
 		return netip.Addr{}

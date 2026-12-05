@@ -13,6 +13,7 @@ package spool
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xuy/agent-mesh/internal/config"
 	"github.com/xuy/agent-mesh/internal/wire"
 )
 
@@ -31,6 +33,15 @@ import (
 // peer that is gone for good, and that peer should not be able to consume the
 // budget of peers that are merely asleep.
 const DefaultMax = 500
+
+// MaxPeerBytes caps the total on-disk queue size for one peer so a large burst
+// of oversized tells cannot exhaust disk or memory.
+const MaxPeerBytes = 32 << 20
+
+// ErrDrop may be returned by a Flush delivery callback when a message was
+// permanently refused by the peer and should be removed rather than blocking
+// everything behind it forever.
+var ErrDrop = errors.New("drop queued entry")
 
 // Why a message was queued. Kept per entry rather than derived later, because
 // by the time anyone looks the peer's state has usually changed -- and "waiting
@@ -70,16 +81,10 @@ func Open(dir string, max int) (*Spool, error) {
 	return &Spool{dir: dir, max: max}, nil
 }
 
-// safeName rejects a peer name that cannot be a filename. Mesh names are
-// claimed through the coordinator and are already constrained, but this file
-// path is derived from something another machine chose, so it is checked here
-// rather than assumed.
+// safeName rejects a peer name that cannot be a safe filename.
 func safeName(peer string) error {
-	if peer == "" {
-		return fmt.Errorf("empty peer name")
-	}
-	if strings.ContainsAny(peer, `/\:*?"<>|`) || peer == "." || peer == ".." {
-		return fmt.Errorf("peer name %q cannot be used as a file name", peer)
+	if err := config.ValidateNodeName(peer); err != nil {
+		return fmt.Errorf("peer name %q cannot be used as a file name: %w", peer, err)
 	}
 	return nil
 }
@@ -96,9 +101,18 @@ func (s *Spool) Add(peer string, env wire.Envelope, reason string) error {
 	if err := safeName(peer); err != nil {
 		return err
 	}
+	b, err := json.Marshal(Entry{Env: env, Queued: time.Now().UTC(), Reason: reason})
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if st, err := os.Stat(s.path(peer)); err == nil && st.Size()+int64(len(b)) > MaxPeerBytes {
+		return fmt.Errorf("the outbox for %s is full (%d bytes limit)", peer, MaxPeerBytes)
+	}
 	have, err := s.readLocked(peer)
 	if err != nil {
 		return err
@@ -107,15 +121,11 @@ func (s *Spool) Add(peer string, env wire.Envelope, reason string) error {
 		return fmt.Errorf("%d messages are already waiting for %s; it has not come back since %s",
 			len(have), peer, have[0].Queued.Format(time.RFC3339))
 	}
-	b, err := json.Marshal(Entry{Env: env, Queued: time.Now().UTC(), Reason: reason})
-	if err != nil {
-		return err
-	}
 	f, err := os.OpenFile(s.path(peer), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("queueing for %s: %w", peer, err)
 	}
-	if _, err := f.Write(append(b, '\n')); err != nil {
+	if _, err := f.Write(b); err != nil {
 		f.Close()
 		return fmt.Errorf("queueing for %s: %w", peer, err)
 	}
@@ -175,6 +185,9 @@ func (s *Spool) Peers() ([]string, error) {
 			continue
 		}
 		peer := strings.TrimSuffix(name, ".jsonl")
+		if safeName(peer) != nil {
+			continue
+		}
 		q, err := s.readLocked(peer)
 		if err != nil || len(q) == 0 {
 			continue
@@ -227,43 +240,67 @@ func (s *Spool) Drop(peer, id string) (int, error) {
 }
 
 // Flush delivers what is waiting for a peer, oldest first, and stops at the
-// first failure so ordering is preserved.
+// first transient failure so ordering is preserved.
 //
-// An entry is removed only after deliver returns nil, and the file is rewritten
-// after each one. A crash between a successful delivery and that rewrite
-// redelivers the message, which is why the envelope keeps its original ID: the
-// receiver drops a duplicate it has already recorded. Losing a message is not
-// recoverable; delivering one twice is, so the ordering of those two operations
-// is chosen deliberately.
+// The spool mutex is never held across deliver(), so a slow or unreachable peer
+// cannot block queueing, inspecting, or flushing any other peer.
+//
+// An entry is removed only after deliver returns nil (or ErrDrop), and the file
+// is rewritten after each one. A crash between a successful delivery and that
+// rewrite redelivers the message, which is why the envelope keeps its original
+// ID: the receiver drops a duplicate it has already recorded.
 func (s *Spool) Flush(peer string, deliver func(wire.Envelope) error) (int, error) {
 	if err := safeName(peer); err != nil {
 		return 0, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	q, err := s.readLocked(peer)
-	if err != nil {
-		return 0, err
-	}
 	sent := 0
-	for i, e := range q {
-		if err := deliver(e.Env); err != nil {
-			if werr := s.writeLocked(peer, q[i:]); werr != nil {
-				return sent, werr
-			}
+	for {
+		s.mu.Lock()
+		q, err := s.readLocked(peer)
+		s.mu.Unlock()
+		if err != nil {
 			return sent, err
 		}
-		sent++
-		if werr := s.writeLocked(peer, q[i+1:]); werr != nil {
+		if len(q) == 0 {
+			return sent, nil
+		}
+		head := q[0]
+		err = deliver(head.Env)
+		dropped := errors.Is(err, ErrDrop)
+		if err != nil && !dropped {
+			return sent, err
+		}
+
+		// Re-lock and remove the delivered/dropped entry while preserving any
+		// messages concurrently added or dropped while deliver() was in flight.
+		s.mu.Lock()
+		cur, rerr := s.readLocked(peer)
+		if rerr != nil {
+			s.mu.Unlock()
+			return sent, rerr
+		}
+		var next []Entry
+		removed := false
+		for i, e := range cur {
+			if !removed && ((head.Env.ID != "" && e.Env.ID == head.Env.ID) || (head.Env.ID == "" && i == 0)) {
+				removed = true
+				continue
+			}
+			next = append(next, e)
+		}
+		werr := s.writeLocked(peer, next)
+		s.mu.Unlock()
+		if werr != nil {
 			return sent, werr
 		}
+		if !dropped {
+			sent++
+		}
 	}
-	return sent, nil
 }
 
-// writeLocked replaces a peer's queue, and removes the file once it is empty so
-// Peers does not report a peer with nothing waiting.
+// writeLocked replaces a peer's queue atomically, and removes the file once it
+// is empty so Peers does not report a peer with nothing waiting.
 func (s *Spool) writeLocked(peer string, q []Entry) error {
 	if len(q) == 0 {
 		if err := os.Remove(s.path(peer)); err != nil && !os.IsNotExist(err) {
@@ -280,9 +317,5 @@ func (s *Spool) writeLocked(peer string, q []Entry) error {
 		b.Write(line)
 		b.WriteByte('\n')
 	}
-	tmp := s.path(peer) + ".new"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path(peer))
+	return config.WriteAtomic(s.path(peer), []byte(b.String()), 0o600)
 }

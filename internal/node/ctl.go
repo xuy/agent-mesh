@@ -1,8 +1,10 @@
 package node
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -15,6 +17,10 @@ import (
 	"github.com/xuy/agent-mesh/internal/spool"
 	"github.com/xuy/agent-mesh/internal/wire"
 )
+
+// ErrWaitTimeout is returned by Ctl.Do when `mesh wait` timed out with no
+// message arriving (as distinct from a daemon crash or socket error).
+var ErrWaitTimeout = errors.New("nothing arrived before the timeout")
 
 // CtlReq is a command from the local CLI to the running daemon.
 type CtlReq struct {
@@ -30,7 +36,8 @@ type CtlReq struct {
 }
 
 // CtlResp is one frame of the daemon's answer. A streaming command sends any
-// number of "chunk" frames and exactly one terminal "ok" or "error" frame.
+// number of "chunk" frames and exactly one terminal "ok", "timeout", or "error"
+// frame.
 type CtlResp struct {
 	Kind    string                   `json:"kind"`
 	Error   string                   `json:"error,omitempty"`
@@ -72,12 +79,16 @@ func (n *Node) ServeCtl(ln net.Listener) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
+			if n.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// Transient accept error (e.g. EMFILE): pause briefly and keep serving.
 			select {
 			case <-n.closed:
 				return
-			default:
+			case <-time.After(50 * time.Millisecond):
 			}
-			return
+			continue
 		}
 		go n.serveCtlConn(c)
 	}
@@ -85,28 +96,34 @@ func (n *Node) ServeCtl(ln net.Listener) {
 
 func (n *Node) serveCtlConn(c net.Conn) {
 	defer c.Close()
-	dec := json.NewDecoder(c)
+	r := bufio.NewReaderSize(c, 16*1024)
 	enc := json.NewEncoder(c)
+
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	var req CtlReq
-	if err := dec.Decode(&req); err != nil {
+	if err := wire.ReadJSONLine(r, wire.MaxFrameBytes, &req); err != nil {
 		return
 	}
-	fail := func(err error) { enc.Encode(CtlResp{Kind: "error", Error: err.Error()}) }
+	_ = c.SetReadDeadline(time.Time{})
 
-	ctx := context.Background()
+	fail := func(err error) { _ = enc.Encode(CtlResp{Kind: "error", Error: err.Error()}) }
+
+	ctx := n.ctx
+	var cancel context.CancelFunc
 	if req.TimeoutSec > 0 {
-		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutSec)*time.Second)
-		defer cancel()
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
 	}
+	defer cancel()
 
 	switch req.Op {
 	case "status":
-		enc.Encode(CtlResp{Kind: "ok", Status: n.status()})
+		_ = enc.Encode(CtlResp{Kind: "ok", Status: n.status()})
 	case "trust":
-		enc.Encode(CtlResp{Kind: "ok", Trust: n.policy.All()})
+		_ = enc.Encode(CtlResp{Kind: "ok", Trust: n.policy.All()})
 	case "audit":
-		enc.Encode(CtlResp{Kind: "ok", Audit: n.Audit(req.Limit)})
+		_ = enc.Encode(CtlResp{Kind: "ok", Audit: n.Audit(req.Limit)})
 	case "allow", "deny", "block", "unblock", "verify", "forget":
 		if req.To == "" {
 			fail(fmt.Errorf("which peer?"))
@@ -117,16 +134,25 @@ func (n *Node) serveCtlConn(c net.Conn) {
 		case "allow":
 			if req.To == "--all" {
 				count := n.policy.AllowAllKnown()
-				enc.Encode(CtlResp{Kind: "ok",
+				_ = enc.Encode(CtlResp{Kind: "ok",
 					Body:  fmt.Sprintf("allowed %d peer(s) to ask this node to work", count),
 					Trust: n.policy.All()})
 				return
 			}
 			err = n.policy.SetMayAsk(req.To, true)
+			if err == nil {
+				_ = n.policy.PinKey(req.To, n.peerKey(req.To))
+			}
 		case "deny":
 			err = n.policy.SetMayAsk(req.To, false)
+			if err == nil {
+				_ = n.policy.PinKey(req.To, n.peerKey(req.To))
+			}
 		case "block":
 			err = n.policy.SetBlocked(req.To, true)
+			if err == nil {
+				_ = n.policy.PinKey(req.To, n.peerKey(req.To))
+			}
 		case "unblock":
 			err = n.policy.SetBlocked(req.To, false)
 		case "verify":
@@ -139,62 +165,79 @@ func (n *Node) serveCtlConn(c net.Conn) {
 			fail(err)
 			return
 		}
-		enc.Encode(CtlResp{Kind: "ok", Body: req.Op + " " + req.To, Trust: n.policy.All()})
+		_ = enc.Encode(CtlResp{Kind: "ok", Body: req.Op + " " + req.To, Trust: n.policy.All()})
 	case "peers":
-		enc.Encode(CtlResp{Kind: "ok", Peers: n.Peers()})
+		_ = enc.Encode(CtlResp{Kind: "ok", Peers: n.Peers()})
 	case "inbox":
-		enc.Encode(CtlResp{Kind: "ok", Msgs: n.Inbox(req.Limit, req.Incoming)})
+		_ = enc.Encode(CtlResp{Kind: "ok", Msgs: n.Inbox(req.Limit, req.Incoming)})
 	case "outbox":
 		box, err := n.Outbox()
 		if err != nil {
 			fail(err)
 			return
 		}
-		enc.Encode(CtlResp{Kind: "ok", Outbox: box})
+		_ = enc.Encode(CtlResp{Kind: "ok", Outbox: box})
 	case "outbox-drop":
 		dropped, err := n.DropQueued(req.To, req.ID)
 		if err != nil {
 			fail(err)
 			return
 		}
-		enc.Encode(CtlResp{Kind: "ok", Body: strconv.Itoa(dropped)})
+		_ = enc.Encode(CtlResp{Kind: "ok", Body: strconv.Itoa(dropped)})
 	case "wait":
+		// Subscribe before checking parked/unread messages so nothing arriving
+		// in the window between the check and the select can be missed.
+		ch, release := n.Subscribe()
+		defer release()
+
+		// Detect client disconnect (e.g. Ctrl+C or a harness killing background
+		// tasks at a turn boundary) so we never leak zombie waiters or advance
+		// the read cursor for a dead connection.
+		clientGone := make(chan struct{})
+		go func() {
+			var b [1]byte
+			_, _ = r.Read(b[:])
+			close(clientGone)
+		}()
+
 		// Anything already parked counts as having arrived: a peer blocked on
 		// us right now is more urgent than the next message.
 		if n.mailbox != nil {
 			if q := n.mailbox.Waiting(); len(q) > 0 && req.ID == "" {
-				enc.Encode(CtlResp{Kind: "ok", Msgs: n.recent(q)})
+				_ = enc.Encode(CtlResp{Kind: "ok", Msgs: n.recent(q)})
 				return
 			}
 		}
-		// Anything that arrived while the agent was busy counts too. Waiting
-		// only for what comes next is a race the agent always eventually
-		// loses, and an agent that has to track an id between turns to avoid
-		// that will forget to.
 		missed := n.Unread()
 		if req.ID != "" {
 			missed = n.since(req.ID)
 		}
 		if len(missed) > 0 {
-			n.setReadCursor(missed[len(missed)-1].ID)
-			enc.Encode(CtlResp{Kind: "ok", Msgs: missed})
+			if err := enc.Encode(CtlResp{Kind: "ok", Msgs: missed}); err == nil {
+				n.setReadCursor(missed[len(missed)-1].ID)
+			}
 			return
 		}
-		ch, release := n.Subscribe()
-		defer release()
 		select {
 		case e := <-ch:
-			n.setReadCursor(e.ID)
-			enc.Encode(CtlResp{Kind: "ok", Msgs: []wire.Envelope{e}})
+			if err := enc.Encode(CtlResp{Kind: "ok", Msgs: []wire.Envelope{e}}); err == nil {
+				n.setReadCursor(e.ID)
+			}
+		case <-clientGone:
+			return
 		case <-ctx.Done():
-			enc.Encode(CtlResp{Kind: "error", Error: "nothing arrived before the timeout"})
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				_ = enc.Encode(CtlResp{Kind: "timeout", Error: ErrWaitTimeout.Error()})
+			} else {
+				_ = enc.Encode(CtlResp{Kind: "error", Error: "daemon shutting down"})
+			}
 		}
 	case "waiting":
 		if n.mailbox == nil {
 			fail(fmt.Errorf("%s answers with an exec adapter, so nothing waits for a human", n.cfg.Name))
 			return
 		}
-		enc.Encode(CtlResp{Kind: "ok", Waiting: n.mailbox.Waiting()})
+		_ = enc.Encode(CtlResp{Kind: "ok", Waiting: n.mailbox.Waiting()})
 	case "reply":
 		if n.mailbox == nil {
 			fail(fmt.Errorf("%s answers with an exec adapter; there is nothing to reply to", n.cfg.Name))
@@ -204,7 +247,7 @@ func (n *Node) serveCtlConn(c net.Conn) {
 			fail(err)
 			return
 		}
-		enc.Encode(CtlResp{Kind: "ok", Body: "answered " + req.ID})
+		_ = enc.Encode(CtlResp{Kind: "ok", Body: "answered " + req.ID})
 	case "tell":
 		queued, err := n.TellWithFiles(ctx, req.To, req.Body, req.Thread, req.Files)
 		if err != nil {
@@ -212,34 +255,30 @@ func (n *Node) serveCtlConn(c net.Conn) {
 			return
 		}
 		if queued {
-			// Said plainly rather than reported as success: the message has not
-			// arrived, and the sender should know that before acting as if it had.
-			enc.Encode(CtlResp{Kind: "ok", Body: "queued for " + req.To + " -- it is not reachable; `mesh outbox` shows what is waiting"})
+			_ = enc.Encode(CtlResp{Kind: "ok", Body: "queued for " + req.To + " -- it is not reachable; `mesh outbox` shows what is waiting"})
 			return
 		}
-		enc.Encode(CtlResp{Kind: "ok", Body: "delivered to " + req.To})
+		_ = enc.Encode(CtlResp{Kind: "ok", Body: "delivered to " + req.To})
 	case "ask":
 		answer, err := n.AskWithFiles(ctx, req.To, req.Body, req.Thread, req.Files, func(chunk string) {
-			enc.Encode(CtlResp{Kind: "chunk", Body: chunk})
+			_ = enc.Encode(CtlResp{Kind: "chunk", Body: chunk})
 		})
 		if err != nil {
 			fail(err)
 			return
 		}
-		enc.Encode(CtlResp{Kind: "ok", Body: answer})
+		_ = enc.Encode(CtlResp{Kind: "ok", Body: answer})
 	case "ping":
 		pr, err := n.Ping(ctx, req.To)
 		if err != nil {
 			fail(err)
 			return
 		}
-		enc.Encode(CtlResp{Kind: "ok", Ping: &pr})
+		_ = enc.Encode(CtlResp{Kind: "ok", Ping: &pr})
 	case "stop":
-		enc.Encode(CtlResp{Kind: "ok", Body: "stopping " + n.cfg.Name})
-		go func() { time.Sleep(100 * time.Millisecond); n.Close(); os.Exit(0) }()
+		_ = enc.Encode(CtlResp{Kind: "ok", Body: "stopping " + n.cfg.Name})
+		go func() { time.Sleep(100 * time.Millisecond); n.requestExit(0) }()
 	default:
-		// Almost always version skew: the CLI was rebuilt and the daemon is
-		// still the process the service manager started from the old binary.
 		fail(fmt.Errorf("this daemon does not know the command %q -- it is probably older than your `mesh` binary. Restart it with `mesh down --name %s && mesh up --name %s`", req.Op, n.cfg.Name, n.cfg.Name))
 	}
 }
@@ -284,29 +323,29 @@ func Dial(name string) (*Ctl, error) {
 // Do sends one command and returns the terminal frame, passing any streamed
 // progress to onChunk.
 func (x *Ctl) Do(req CtlReq, onChunk func(string)) (CtlResp, error) {
-	var last CtlResp
+	var zero CtlResp
 	c, err := dialControl(x.name, 5*time.Second)
 	if err != nil {
-		return last, fmt.Errorf("no mesh daemon is running for %q -- start one with `mesh up --name %s`", x.name, x.name)
+		return zero, fmt.Errorf("no mesh daemon is running for %q -- start one with `mesh up --name %s`", x.name, x.name)
 	}
 	defer c.Close()
 	if err := json.NewEncoder(c).Encode(req); err != nil {
-		return last, err
+		return zero, err
 	}
 	dec := json.NewDecoder(c)
 	for {
 		var resp CtlResp
 		if err := dec.Decode(&resp); err != nil {
-			if last.Kind == "" {
-				return last, fmt.Errorf("the daemon closed the connection without answering")
-			}
-			return last, nil
+			return zero, fmt.Errorf("the daemon closed the connection without answering")
 		}
 		if resp.Kind == "chunk" {
 			if onChunk != nil {
 				onChunk(resp.Body)
 			}
 			continue
+		}
+		if resp.Kind == "timeout" {
+			return resp, ErrWaitTimeout
 		}
 		if resp.Kind == "error" {
 			return resp, fmt.Errorf("%s", resp.Error)
