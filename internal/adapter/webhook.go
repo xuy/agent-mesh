@@ -12,35 +12,15 @@ import (
 	"time"
 )
 
-// Webhook delivers a question to a resident agent over local HTTP.
-//
-// This is the mode for agents that are already running as a daemon -- OpenClaw
-// and anything else with a local API -- and it is the one that reaches a *live*
-// session with its context intact, rather than starting a fresh one the way
-// Exec does.
-//
-// The endpoint may answer either way, and the adapter accepts both:
-//
-//   - synchronously, by returning the answer in the response body;
-//   - asynchronously, by acknowledging with an empty body, in which case the
-//     question parks until someone runs `mesh reply <id>`.
+// Webhook delivers questions to a resident agent's local HTTP API.
+// If the endpoint returns an answer (and Async is false), it completes
+// synchronously; otherwise it parks in Box until `mesh reply <id>`.
 type Webhook struct {
-	// URL is the local endpoint to POST to, e.g.
-	// http://127.0.0.1:8080/api/sessions/main/messages
-	URL string
-
-	// Header is an optional raw header line, e.g.
-	// "Authorization: Bearer <token>". Resident agents generally require one.
-	Header string
-
-	// Async forces the parked path even when the endpoint returns a body.
-	Async bool
-
-	// Timeout bounds the POST itself, not the agent's thinking.
+	URL     string
+	Header  string // optional "Name: Value" header
+	Async   bool
 	Timeout time.Duration
-
-	// Box parks questions that are not answered in the response.
-	Box *Mailbox
+	Box     *Mailbox
 
 	once   sync.Once
 	box    *Mailbox

@@ -1,9 +1,5 @@
-// Package node implements the per-agent daemon: one long-lived process that
-// owns an agent's tunnel, its roster, its inbox, and its local control socket.
-//
-// One process per agent, not one per message: bringing up a tailcat server
-// costs a netcheck and a DERP handshake, so the daemon pays that once and the
-// CLI reaches it over a unix socket in microseconds.
+// Package node implements the per-agent daemon: tailcat tunnel, roster cache,
+// inbox/audit logs, offline spool, and Unix control socket.
 package node
 
 import (
@@ -41,16 +37,8 @@ const maxAskDuration = time.Hour
 const maxSeenIDs = 4096
 
 const (
-	// hubKeepalive is how often a node pings the coordinator. Each ping draws
-	// a reply, so it doubles as the proof that the connection is still alive.
-	hubKeepalive = 15 * time.Second
-
-	// hubSilenceTimeout is how long a node waits to hear anything at all
-	// before assuming the connection is dead and rebuilding it. It sets the
-	// worst-case time to recover from a coordinator that vanished without
-	// closing, so it is kept to a small multiple of the keepalive rather than
-	// a comfortable margin: two missed replies is already conclusive.
-	hubSilenceTimeout = 45 * time.Second
+	hubKeepalive      = 15 * time.Second
+	hubSilenceTimeout = 45 * time.Second // 2 missed pings
 )
 
 // Node is a running agent on the mesh.

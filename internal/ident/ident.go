@@ -1,5 +1,4 @@
-// Package ident holds a node's cryptographic identity and the addressing rules
-// that let one node prove which peer is calling it.
+// Package ident manages dual-key node identities and tunnel address derivation.
 package ident
 
 import (
@@ -13,17 +12,9 @@ import (
 	"tailscale.com/types/key"
 )
 
-// Identity is a node's permanent identity on the mesh: two WireGuard node keys.
-//
-// Two, not one, because a DERP relay keys its clients by node public key and
-// admits one connection per key. A process that both serves (accepting peers)
-// and dials (reaching peers) holds two DERP connections at once, so it needs
-// two keys or the second connection evicts the first.
-//
-// Server is the node's address: its tailcat ConnBlob is derived from it, and
-// peers dial it. Client is the node's caller identity: peers allowlist it and
-// use it to attribute inbound connections. Both are published in the roster;
-// both are permanent, generated once by `mesh init`.
+// Identity holds two permanent WireGuard keys: Server (the node's ConnBlob
+// address) and Client (its dialer identity). Separate keys are required because
+// DERP relays admit only one connection per public key.
 type Identity struct {
 	Server key.NodePrivate
 	Client key.NodePrivate
@@ -98,17 +89,8 @@ func ParsePub(s string) (key.NodePublic, error) {
 	return k, err
 }
 
-// Addr returns the tunnel address a node key answers on.
-//
-// It reproduces tailcat's derivation: Tailscale's ULA range fd7a:115c:a1e0::/48
-// with the low 80 bits taken from the node public key. This is what makes
-// sender attribution free — the remote address of an accepted connection maps
-// back to exactly one peer, with no in-band handshake.
-//
-// Only 80 bits of the key appear in the address, which is not enough to be a
-// credential on its own. It does not need to be: WireGuard already refused the
-// tunnel unless the peer's *full* public key was on the allowlist, so the
-// address is only disambiguating among peers that are already authenticated.
+// Addr reproduces tailcat's IPv6 derivation (fd7a:115c:a1e0::/48 + low 80 bits
+// of k) to map accepted tunnel connections back to an allowlisted peer.
 func Addr(k key.NodePublic) netip.Addr {
 	var a [16]byte
 	r := k.Raw32()
@@ -117,35 +99,19 @@ func Addr(k key.NodePublic) netip.Addr {
 	return netip.AddrFrom16(a)
 }
 
-// Info is a node's public entry in the mesh roster: the record that turns a
-// name into something dialable.
+// Info is a node's public roster entry.
 type Info struct {
-	Name string `json:"name"`
-	Mesh string `json:"mesh,omitempty"`
-
-	// Blob is the node's tailcat ConnBlob. It is regenerated every time the
-	// daemon starts (it embeds the DERP region), which is exactly why the
-	// control plane exists: names are stable, addresses are not.
-	Blob string `json:"blob"`
-
-	ServerPub string `json:"server_pub"`
-	ClientPub string `json:"client_pub"`
-
-	// Agent names the software behind the node ("claude-code", "opencode"),
-	// and Kinds lists what it will answer to. Both are advisory: they let an
-	// agent pick a peer to ask without a human explaining the mesh.
-	Agent string   `json:"agent,omitempty"`
-	Kinds []string `json:"kinds,omitempty"`
-	Note  string   `json:"note,omitempty"`
-
-	// Started is when this node's daemon came up. It is what tells a peer the
-	// node restarted: addresses are deliberately stable across restarts, so a
-	// cached tunnel would otherwise look valid while pointing at a dead
-	// WireGuard session.
-	Started time.Time `json:"started,omitzero"`
-
-	Seen   time.Time `json:"seen,omitzero"`
-	Online bool      `json:"online,omitempty"`
+	Name      string    `json:"name"`
+	Mesh      string    `json:"mesh,omitempty"`
+	Blob      string    `json:"blob"`
+	ServerPub string    `json:"server_pub"`
+	ClientPub string    `json:"client_pub"`
+	Agent     string    `json:"agent,omitempty"`
+	Kinds     []string  `json:"kinds,omitempty"`
+	Note      string    `json:"note,omitempty"`
+	Started   time.Time `json:"started,omitzero"` // invalidates cached tunnels across restarts at same Blob
+	Seen      time.Time `json:"seen,omitzero"`
+	Online    bool      `json:"online,omitempty"`
 }
 
 // ClientAddr returns the tunnel address this peer calls other nodes from.

@@ -6,19 +6,10 @@ import (
 	"time"
 )
 
-// DefaultRatePerMinute is what a peer may send before being told to slow down.
-//
-// Generous for anything a person drives and for normal agent traffic, and low
-// enough that an agent stuck in a loop is stopped in seconds rather than after
-// it has spent someone else's tokens for an hour. The failure this guards
-// against is not malice, it is a retry loop with no backoff, which is the most
-// ordinary bug there is.
-const DefaultRatePerMinute = 60
-
-// burstFraction is how much of a minute's allowance can arrive at once, so a
-// legitimate flurry -- an agent fanning a question out and reading answers back
-// -- is not mistaken for a runaway.
-const burstFraction = 3
+const (
+	DefaultRatePerMinute = 60
+	burstFraction        = 3
+)
 
 // limiter is a token bucket per peer.
 type limiter struct {

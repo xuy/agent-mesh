@@ -1,14 +1,6 @@
-// Package connect registers the mesh with the agent harnesses installed on
-// this machine.
-//
-// This is where the promise of "any agent" is either kept or not. Every
-// harness here is one someone actually runs, and each gets the best
-// integration it can accept rather than the same one everywhere -- a skill
-// where skills exist, a tool server where that is all there is.
-//
-// The rule throughout: never damage a config we do not fully understand. A
-// file we can parse is updated atomically with a backup beside it; a file we
-// cannot is left alone and the exact snippet is printed instead.
+// Package connect registers the mesh MCP server with detected local agent harnesses.
+// Parseable configs are updated atomically with a one-time backup; unparseable
+// or commented configs are left untouched and a manual snippet is returned.
 package connect
 
 import (

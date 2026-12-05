@@ -24,39 +24,10 @@ func (schtasks) Describe() string { return "Task Scheduler (a logon task)" }
 
 func taskName(name string) string { return `\` + label(name) }
 
-// Install registers a logon task from an XML definition.
-//
-// The obvious form, `schtasks /Create /SC ONLOGON`, cannot be used: it fails
-// with "Access is denied" unless the shell is elevated. Verified on Windows 11
-// by elimination -- ONCE, HOURLY and MINUTE all succeed unelevated while
-// ONLOGON and ONSTART do not, in the root folder and in a subfolder alike. A
-// logon trigger scoped to one named user, which is what the XML below carries,
-// needs no such privilege, so the XML path is the one that works for a person
-// who has not thought about elevation.
-//
-// It also carries three settings that have no command-line flag, each of which
-// is a way for the daemon to die quietly:
-//
-//   - ExecutionTimeLimit defaults to 72 hours. Task Scheduler kills the daemon
-//     three days in, which reads as a node that vanished for no reason.
-//   - The battery defaults stop the task on battery and refuse to start it
-//     there, so on a laptop the mesh ends when the charger comes out.
-//   - Nothing restarts a daemon that dies. RestartOnFailure looks like
-//     launchd's KeepAlive and is not: it covers a task that fails to *start*,
-//     while a process that exits non-zero counts as the task completing. Killed
-//     the daemon and watched Task Scheduler record "Last Result: 1", state
-//     "Ready", and do nothing for 200 seconds. The mechanism that does work is
-//     a repeating TimeTrigger, which fires every minute forever;
-//     MultipleInstancesPolicy IgnoreNew makes every tick a no-op while the
-//     daemon is alive, so the repeat only has an effect once it is not. The
-//     repetition has to hang off a TimeTrigger and not the LogonTrigger: a
-//     trigger's repetition only arms when the trigger itself fires, so a logon
-//     trigger repeats nothing until the next logon -- which is never, for the
-//     session that just installed it.
-//
-// MESH_HOME still cannot be passed through -- Task Scheduler has no environment
-// element -- so a node using a custom location needs it set as a user
-// environment variable.
+// Install registers an unelevated per-user Task Scheduler XML definition.
+// XML is required for: user-scoped LogonTrigger (no elevation), PT0S time
+// limit (default kills after 72h), battery flags, and a 1-minute TimeTrigger
+// with IgnoreNew (since RestartOnFailure does not restart exited processes).
 func (s schtasks) Install(name, exe string) error {
 	if err := config.ValidateNodeName(name); err != nil {
 		return err

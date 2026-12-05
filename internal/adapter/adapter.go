@@ -1,8 +1,4 @@
-// Package adapter turns an inbound question into an answer.
-//
-// This is the layer that makes the mesh a mesh of agents rather than a message
-// pipe: an adapter is the seam where a message stops being bytes and becomes a
-// prompt to whatever model or human is behind the node.
+// Package adapter maps inbound mesh asks to Mailbox, Exec, Webhook, or Notify handlers.
 package adapter
 
 import (
@@ -182,19 +178,11 @@ func truncateRunes(s string, max int) string {
 	return s
 }
 
-// Exec answers by running a command and streaming its stdout back.
-//
-// The question is never interpolated into the command line. It arrives in the
-// MESH_BODY environment variable and on the command's stdin, so a remote agent
-// cannot inject shell syntax into a node it is merely allowed to talk to.
+// Exec runs Cmd via the platform shell, passing the question via MESH_BODY and
+// stdin (never interpolated into the command string).
 type Exec struct {
-	// Cmd is a shell command, run with `sh -c`. It should reference the
-	// question as "$MESH_BODY" (quoted) or read it from stdin.
-	Cmd string
-	// Dir is the working directory, if any.
-	Dir string
-	// Shell overrides the interpreter. Defaults to sh on Unix and PowerShell
-	// on Windows; see ShellHint.
+	Cmd   string
+	Dir   string
 	Shell string
 
 	mu          sync.Mutex

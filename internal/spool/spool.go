@@ -1,14 +1,4 @@
-// Package spool holds messages for peers that are not reachable yet.
-//
-// Without it, `mesh send` to an offline peer fails and the message is gone --
-// which is worst at exactly the moment it is most likely, since the ordinary
-// reason a peer is unreachable is that it restarted a second ago. The queue is
-// the sender's: no coordinator sees it, nothing is stored in the middle, and a
-// mesh with no server keeps having no server.
-//
-// It is deliberately not a mail system. Only `tell` is queued -- an `ask` has
-// someone blocked on the answer, and a reply that arrives after the asker gave
-// up is worse than a refusal.
+// Package spool provides per-peer sender-side disk queues for offline tells.
 package spool
 
 import (
@@ -26,37 +16,21 @@ import (
 	"github.com/xuy/agent-mesh/internal/wire"
 )
 
-// DefaultMax is how many messages may wait for one peer.
-//
-// Per peer rather than overall, so one agent that never comes back cannot
-// starve delivery to everyone else -- the failure it is guarding against is a
-// peer that is gone for good, and that peer should not be able to consume the
-// budget of peers that are merely asleep.
-const DefaultMax = 500
+const (
+	DefaultMax   = 500
+	MaxPeerBytes = 32 << 20
+)
 
-// MaxPeerBytes caps the total on-disk queue size for one peer so a large burst
-// of oversized tells cannot exhaust disk or memory.
-const MaxPeerBytes = 32 << 20
-
-// ErrDrop may be returned by a Flush delivery callback when a message was
-// permanently refused by the peer and should be removed rather than blocking
-// everything behind it forever.
+// ErrDrop instructs Flush to remove a permanently refused entry rather than
+// retrying it ahead of newer messages.
 var ErrDrop = errors.New("drop queued entry")
 
-// Why a message was queued. Kept per entry rather than derived later, because
-// by the time anyone looks the peer's state has usually changed -- and "waiting
-// because it was offline" and "waiting because the tunnel failed while it
-// looked online" call for different reactions from whoever is reading.
 const (
-	// ReasonOffline: the roster said the peer was not up.
-	ReasonOffline = "peer offline"
-	// ReasonUnreachable: the roster said it was up and the tunnel failed anyway.
+	ReasonOffline     = "peer offline"
 	ReasonUnreachable = "unreachable"
 )
 
-// Entry is one message waiting to be delivered, with the time it was queued and
-// why. The envelope keeps its original TS, so a receiver can tell that a
-// message was delayed rather than merely sent late.
+// Entry is one queued message with its enqueue time and reason.
 type Entry struct {
 	Env    wire.Envelope `json:"env"`
 	Queued time.Time     `json:"queued"`
@@ -91,12 +65,7 @@ func safeName(peer string) error {
 
 func (s *Spool) path(peer string) string { return filepath.Join(s.dir, peer+".jsonl") }
 
-// Add queues a message for a peer.
-//
-// A full queue is an error rather than a silent drop of the oldest entry. The
-// cap exists for a peer that is never coming back, and in that case the honest
-// thing is to tell the sender now -- quietly discarding what it asked to send
-// would make the spool a place messages go to disappear.
+// Add appends a message to peer's queue, returning an error if full.
 func (s *Spool) Add(peer string, env wire.Envelope, reason string) error {
 	if err := safeName(peer); err != nil {
 		return err
@@ -198,13 +167,7 @@ func (s *Spool) Peers() ([]string, error) {
 	return out, nil
 }
 
-// Drop removes queued messages for a peer: one of them if id is given, all of
-// them otherwise. It returns how many it removed.
-//
-// A queue with no way out is a trap. A test run, or a peer that is never coming
-// back, leaves messages that will be delivered weeks later to someone who has
-// no idea what they refer to -- and until this existed the only remedy was to
-// find the file and delete it by hand.
+// Drop removes one queued message (when id != "") or all queued messages for peer.
 func (s *Spool) Drop(peer, id string) (int, error) {
 	if err := safeName(peer); err != nil {
 		return 0, err
@@ -239,16 +202,8 @@ func (s *Spool) Drop(peer, id string) (int, error) {
 	return n, nil
 }
 
-// Flush delivers what is waiting for a peer, oldest first, and stops at the
-// first transient failure so ordering is preserved.
-//
-// The spool mutex is never held across deliver(), so a slow or unreachable peer
-// cannot block queueing, inspecting, or flushing any other peer.
-//
-// An entry is removed only after deliver returns nil (or ErrDrop), and the file
-// is rewritten after each one. A crash between a successful delivery and that
-// rewrite redelivers the message, which is why the envelope keeps its original
-// ID: the receiver drops a duplicate it has already recorded.
+// Flush delivers queued messages for peer oldest-first without holding s.mu
+// across deliver, stopping on the first transient error.
 func (s *Spool) Flush(peer string, deliver func(wire.Envelope) error) (int, error) {
 	if err := safeName(peer); err != nil {
 		return 0, err

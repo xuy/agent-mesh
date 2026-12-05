@@ -112,21 +112,9 @@ type Mesh struct {
 
 const invitePrefix = "am1."
 
-// Invite encodes the mesh into one string a person can carry to another
-// machine. It is a secret: it carries the join key.
-//
-// The format is "am1.<mesh>.<address>.<joinkey>" rather than base64-of-JSON,
-// which inflates by a third and hides what the thing is. Two fields are
-// deliberately absent:
-//
-//   - Note, because it is decoration and the coordinator can say it later.
-//   - Coordinator, because it names a node on *this* machine; carrying it
-//     across would make a node on the far machine that happens to share the
-//     name believe it coordinates the mesh, and publish its own address as the
-//     one everyone should join.
-//
-// The address is already in its short form: a coordinator publishes it that
-// way, naming its relay by number rather than embedding the relay's record.
+// Invite encodes the mesh into "am1.<mesh>.<hub>.<join>".
+// Coordinator and Note are omitted so joining nodes never inherit another
+// machine's coordinator role.
 func (m Mesh) Invite() string {
 	return invitePrefix + SanitizeMeshName(m.Name) + "." + m.Hub + "." + m.Join
 }
@@ -170,11 +158,7 @@ func SanitizeMeshName(s string) string {
 	return out
 }
 
-// NewJoinKey returns a fresh join secret.
-//
-// Twelve bytes, not more: it is carried by hand, and it is the second factor
-// behind an address that is already unguessable, so length past this buys
-// nothing and costs the person typing it.
+// NewJoinKey returns a 12-byte base64url join secret.
 func NewJoinKey() string {
 	var b [12]byte
 	rand.Read(b[:])
@@ -194,38 +178,20 @@ func LoadMesh() (Mesh, error) {
 // SaveMesh writes the machine's mesh description.
 func (m Mesh) Save() error { return writeJSON(MeshPath(), m, 0o600) }
 
-// Node is one agent's settings.
+// Node is one agent's persisted settings.
 type Node struct {
-	Name  string   `json:"name"`
-	Mesh  string   `json:"mesh,omitempty"`
-	Agent string   `json:"agent,omitempty"` // "claude-code", "opencode", ...
-	Kinds []string `json:"kinds,omitempty"`
-	Note  string   `json:"note,omitempty"`
-
-	// Adapter is this node's delivery mode -- how a question reaches whoever
-	// answers it:
-	//
-	//   mailbox  park it for `mesh reply` (the default; works for anything)
-	//   exec     run Exec and stream its stdout back (a fresh agent session)
-	//   webhook  POST to a resident agent's local API (a live session)
-	//   notify   park it, but run Exec first so someone notices
-	Adapter string `json:"adapter,omitempty"`
-	Exec    string `json:"exec,omitempty"`
-
-	// RatePerMinute caps how fast one peer may send to this node. Zero means
-	// the default; a negative number means no limit.
-	RatePerMinute int `json:"rate_per_minute,omitempty"`
-
-	WebhookURL    string `json:"webhook_url,omitempty"`
-	WebhookHeader string `json:"webhook_header,omitempty"`
-	WebhookAsync  bool   `json:"webhook_async,omitempty"`
-
-	// Region pins the DERP relay this node bootstraps through, chosen by the
-	// first start's latency check. A node's address encodes its relay, so
-	// without pinning the address would change on every restart -- which would
-	// invalidate every invite handed out by a coordinator, and stale every
-	// peer's cached roster entry.
-	Region int `json:"region,omitempty"`
+	Name          string   `json:"name"`
+	Mesh          string   `json:"mesh,omitempty"`
+	Agent         string   `json:"agent,omitempty"`
+	Kinds         []string `json:"kinds,omitempty"`
+	Note          string   `json:"note,omitempty"`
+	Adapter       string   `json:"adapter,omitempty"` // mailbox | exec | webhook | notify
+	Exec          string   `json:"exec,omitempty"`
+	RatePerMinute int      `json:"rate_per_minute,omitempty"` // 0 = default, <0 = unlimited
+	WebhookURL    string   `json:"webhook_url,omitempty"`
+	WebhookHeader string   `json:"webhook_header,omitempty"`
+	WebhookAsync  bool     `json:"webhook_async,omitempty"`
+	Region        int      `json:"region,omitempty"` // pinned public DERP region ID
 }
 
 // LoadNode reads a node's settings.

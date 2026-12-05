@@ -1,12 +1,4 @@
-// Package policy decides which peers this node will deal with, and what they
-// are allowed to make it do.
-//
-// A mesh of agents is a prompt-injection surface by construction: the whole
-// point is that text written by another machine reaches a model that can run
-// commands. Two defences live here. The first is identity -- a peer's key is
-// pinned the first time it is seen, so a name cannot be quietly taken over by
-// a different key later. The second is authority -- being on the mesh lets you
-// say something, but not necessarily make this node *do* something.
+// Package policy enforces per-peer TOFU key pinning, rate limits, and ask permissions.
 package policy
 
 import (
@@ -21,63 +13,31 @@ import (
 	"github.com/xuy/agent-mesh/internal/config"
 )
 
-// Peer is what this node has decided about another one.
+// Peer holds this node's persisted trust state for one remote peer.
 type Peer struct {
-	Name string `json:"name"`
-
-	// Key is the peer's server public key as first seen (what `mesh id` prints).
-	// ClientKey is the peer's client public key, proven by the WireGuard tunnel.
-	// A change in either under the same name is refused: it is either an
-	// impersonation attempt or a peer that was rebuilt, and the two are
-	// indistinguishable from here, so a person has to say which.
-	Key       string `json:"key"`
-	ClientKey string `json:"client_key,omitempty"`
-
-	// Verified records that a human compared fingerprints out of band. Nothing
-	// enforces it; it is there so `mesh peers` can show which peers are
-	// trusted because someone checked, and which are trusted because they
-	// turned up first.
-	Verified bool `json:"verified,omitempty"`
-
-	Blocked bool `json:"blocked,omitempty"`
-
-	// MayAsk allows the peer to make this node work: run its adapter, spend
-	// its tokens, execute its commands. Telling is always allowed -- a message
-	// that lands in an inbox costs nothing and commits no one.
-	MayAsk bool `json:"may_ask"`
-
+	Name      string    `json:"name"`
+	Key       string    `json:"key"`                  // pinned ServerPub (shown by `mesh id`)
+	ClientKey string    `json:"client_key,omitempty"` // pinned ClientPub (proven by WireGuard)
+	Verified  bool      `json:"verified,omitempty"`
+	Blocked   bool      `json:"blocked,omitempty"`
+	MayAsk    bool      `json:"may_ask"`
 	FirstSeen time.Time `json:"first_seen,omitzero"`
 	LastSeen  time.Time `json:"last_seen,omitzero"`
 }
 
 // Decision is the outcome of checking an inbound message.
 type Decision struct {
-	Allowed bool
-	// RateLimited is true when the message was refused only because the peer
-	// exceeded its message rate, so callers can avoid amplifying floods into
-	// audit logs.
+	Allowed     bool
 	RateLimited bool
-	// Reason is shown to the peer when it is refused, so it can act rather
-	// than guess. It names the command that would grant what was refused.
-	Reason string
+	Reason      string
 }
 
-// Store holds this node's decisions about its peers, on disk.
+// Store holds per-peer trust decisions on disk.
 type Store struct {
-	path string
-
-	mu    sync.Mutex
-	peers map[string]*Peer
-
-	rate *rateKeeper
-
-	// DefaultMayAsk is whether an unknown peer may make this node work.
-	//
-	// It is set from the node's delivery mode rather than fixed, because the
-	// blast radius differs by an order of magnitude. A mailbox node's "work"
-	// is showing a human a question, so being open is right. An exec or
-	// webhook node's "work" is running a command or waking a live agent, so a
-	// peer that has never been vouched for should have to be let in first.
+	path          string
+	mu            sync.Mutex
+	peers         map[string]*Peer
+	rate          *rateKeeper
 	DefaultMayAsk bool
 }
 

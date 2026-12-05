@@ -1,9 +1,4 @@
-// Package wire defines the message envelope agents exchange over the mesh
-// data plane, plus the framing used on every mesh connection.
-//
-// The framing is newline-delimited JSON in both directions. A request opens a
-// connection and the connection stays open for the reply, so a long-running
-// agent can stream progress before it answers.
+// Package wire defines the mesh data-plane envelope and bounded newline-JSON framing.
 package wire
 
 import (
@@ -20,110 +15,55 @@ import (
 	"time"
 )
 
-// MaxFrameBytes bounds a single newline-delimited JSON frame on any mesh or
-// control connection. File chunks are 256 KiB (~350 KiB base64 JSON), so 2 MiB
-// leaves ample headroom while preventing unbounded memory allocation from a
-// malicious or malfunctioning peer.
+// MaxFrameBytes bounds a single newline-delimited JSON frame (file chunks are
+// 256 KiB, ~350 KiB base64 JSON).
 const MaxFrameBytes = 2 << 20
 
-// Version is the envelope version. Receivers ignore unknown fields, so the
-// format can grow without a version bump; this exists to reject a future
-// incompatible change.
-const Version = 1
-
-// Port is the TCP port a node serves the mesh protocol on, inside its tunnel.
-const Port = 7020
-
-// HubPort is the TCP port the control plane serves on, inside its tunnel.
-const HubPort = 7010
+const (
+	Version = 1
+	Port    = 7020
+	HubPort = 7010
+)
 
 // Kind is an envelope's message type.
 type Kind string
 
 const (
-	// KindTell is fire-and-forget: it lands in the recipient's inbox and is
-	// acknowledged, but no answer is produced.
-	KindTell Kind = "tell"
-	// KindAsk expects an answer from the recipient's adapter.
-	KindAsk Kind = "ask"
-	// KindAck confirms receipt of a tell.
-	KindAck Kind = "ack"
-	// KindChunk is partial progress toward an answer.
+	KindTell  Kind = "tell"
+	KindAsk   Kind = "ask"
+	KindAck   Kind = "ack"
 	KindChunk Kind = "chunk"
-	// KindDone carries the final answer and ends the exchange.
-	KindDone Kind = "done"
-	// KindError ends the exchange without an answer.
+	KindDone  Kind = "done"
 	KindError Kind = "error"
-	// KindFile carries one chunk of an attached file, after the message that
-	// announced it.
-	KindFile Kind = "file"
+	KindFile  Kind = "file"
 )
 
 // File describes an attachment travelling with a message.
-//
-// Agents produce things that are not sentences -- a patch, a log, a screenshot
-// -- and without a way to send them every application invents base64 in a
-// message body, badly. This is a communication primitive because the file is
-// what is being communicated.
 type File struct {
 	Name string `json:"name"`
 	Size int64  `json:"size"`
-	// Sum is the SHA-256 of the contents, so the receiver can tell a truncated
-	// transfer from a complete one rather than trusting a byte count.
-	Sum string `json:"sum,omitempty"`
-	// Path is filled in by the receiver: where the file was written locally.
-	// It is never sent.
-	Path string `json:"path,omitempty"`
+	Sum  string `json:"sum,omitempty"`  // SHA-256 hex
+	Path string `json:"path,omitempty"` // local-only; never sent on the wire
 }
 
 // Envelope is one message on the mesh.
 type Envelope struct {
-	V    int    `json:"v"`
-	ID   string `json:"id,omitempty"`   // unique per request
-	Corr string `json:"corr,omitempty"` // the ID this frame answers
-	From string `json:"from,omitempty"` // sender's mesh name; verified by the receiver
-	To   string `json:"to,omitempty"`   // recipient's mesh name
-	Kind Kind   `json:"kind"`
-
-	// Thread groups an exchange so an adapter can keep model context across
-	// turns. Empty means a one-shot with no memory.
-	Thread string `json:"thread,omitempty"`
-
-	// Deadline is when the sender stops waiting. Receivers should abandon
-	// work past it rather than answer into a closed connection.
-	Deadline time.Time `json:"deadline,omitzero"`
-
-	TS   time.Time `json:"ts,omitzero"`
-	Body string    `json:"body,omitempty"`
-
-	// Type and Data belong to whatever is built on top of the mesh, and the
-	// mesh never looks inside either.
-	//
-	// This is the whole platform position in two fields. A task protocol, a
-	// job queue, a code review workflow -- each wants its own vocabulary and
-	// its own payload, and if the mesh defined one of those it would be
-	// choosing for everybody and would be wrong for somebody. Carrying an
-	// opaque type and an opaque payload costs nothing and lets an application
-	// have a protocol without the substrate having an opinion.
-	//
-	// Type should be namespaced by whoever owns it ("task/progress"), so two
-	// applications on one mesh cannot collide.
-	Type string          `json:"type,omitempty"`
-	Data json.RawMessage `json:"data,omitempty"`
-
-	// Files announces attachments that follow this message as KindFile
-	// frames, in order.
-	Files []File `json:"files,omitempty"`
-
-	// Chunk carries attachment bytes on a KindFile frame, base64 encoded.
-	// Base64 rather than a binary framing because the whole connection is one
-	// JSON stream, and a second framing beside it is a source of bugs out of
-	// proportion to the third it would save.
-	Chunk []byte `json:"chunk,omitempty"`
-	// Index says which announced file a chunk belongs to.
-	Index int `json:"index,omitempty"`
-	// Last marks the final chunk of a file.
-	Last bool `json:"last,omitempty"`
+	V        int             `json:"v"`
+	ID       string          `json:"id,omitempty"`
+	Corr     string          `json:"corr,omitempty"`
+	From     string          `json:"from,omitempty"` // verified against tunnel RemoteAddr
+	To       string          `json:"to,omitempty"`
+	Kind     Kind            `json:"kind"`
+	Thread   string          `json:"thread,omitempty"`
+	Deadline time.Time       `json:"deadline,omitzero"`
+	TS       time.Time       `json:"ts,omitzero"`
+	Body     string          `json:"body,omitempty"`
+	Type     string          `json:"type,omitempty"`  // opaque application type
+	Data     json.RawMessage `json:"data,omitempty"`  // opaque application payload
+	Files    []File          `json:"files,omitempty"` // announced attachments followed by KindFile frames
+	Chunk    []byte          `json:"chunk,omitempty"`
+	Index    int             `json:"index,omitempty"`
+	Last     bool            `json:"last,omitempty"`
 }
 
 // NewID returns a sortable unique message ID: a millisecond timestamp followed
