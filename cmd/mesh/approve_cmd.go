@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xuy/agent-mesh/internal/config"
 	"github.com/xuy/agent-mesh/internal/node"
 )
 
@@ -20,7 +21,13 @@ func cmdApprove(args []string) error {
 	asJSON := fs.Bool("json", false, "machine-readable output")
 	fs.Parse(hoistFlags(fs, args))
 
-	c, _, err := ctlFor(*name)
+	target := *name
+	if target == "" {
+		if m, err := config.LoadMesh(); err == nil && m.Coordinator != "" {
+			target = m.Coordinator
+		}
+	}
+	c, _, err := ctlFor(target)
 	if err != nil {
 		return err
 	}
